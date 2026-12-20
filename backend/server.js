@@ -18,6 +18,10 @@ const activeAutopilotJobs    = new Set();
 const cancelledAutopilotJobs = new Set();
 let storeChain = Promise.resolve();
 
+class HttpError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = path.dirname(__filename);
 const ROOT        = path.resolve(__dirname, "..");
@@ -27,6 +31,8 @@ const UPLOADS_DIR = path.join(__dirname, "uploads");
 const RENDERS_DIR = path.join(__dirname, "renders");
 const TMP_DIR      = path.join(__dirname, "tmp");
 const PORT = Number(process.env.PORT || 3000);
+// Bind to localhost by default so the dashboard (and anything it can read) is not exposed to your network.
+const HOST = process.env.HOST || "127.0.0.1";
 
 const parser = new Parser({
   timeout: 15000,
@@ -123,7 +129,8 @@ async function body(req) {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
   if (!chunks.length) return {};
-  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  try { return JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+  catch { throw new HttpError(400, "Request body must be valid JSON."); }
 }
 
 function fingerprint(title, source) {
@@ -206,11 +213,13 @@ function normalizeItem(item, source) {
 }
 
 async function refreshFeeds() {
-  const store = await readStore();
-  const existing = new Map(store.stories.map(s => [s.fingerprint, s]));
+  const snapshot = await readStore();
+  const known = new Set(snapshot.stories.map(st => st.fingerprint));
+  const fresh = new Map();
   const results = [], errors = [];
 
-  for (const source of store.sources.filter(s => s.active)) {
+  // Network fetches happen outside the store lock; only the final merge is serialized.
+  for (const source of snapshot.sources.filter(src => src.active)) {
     if (source.type && source.type !== "rss") continue;
     try {
       const feed = await parser.parseURL(source.url);
@@ -218,8 +227,8 @@ async function refreshFeeds() {
       let added = 0;
       for (const item of items) {
         const story = normalizeItem(item, source);
-        if (!existing.has(story.fingerprint)) {
-          existing.set(story.fingerprint, story);
+        if (!known.has(story.fingerprint) && !fresh.has(story.fingerprint)) {
+          fresh.set(story.fingerprint, story);
           added++;
         }
       }
@@ -230,16 +239,18 @@ async function refreshFeeds() {
     }
   }
 
-  const stories = [...existing.values()].sort(
-    (a, b) => new Date(b.publishedAt || b.importedAt) - new Date(a.publishedAt || a.importedAt)
-  );
-  await writeStore({ ...store, stories });
-  return { added: results.reduce((n, r) => n + r.added, 0), results, errors, stories, sources: store.sources };
+  const merged = await mutateStore(store => {
+    const existing = new Set(store.stories.map(st => st.fingerprint));
+    for (const story of fresh.values()) if (!existing.has(story.fingerprint)) store.stories.push(story);
+    store.stories.sort((x, y) => new Date(y.publishedAt || y.importedAt) - new Date(x.publishedAt || x.importedAt));
+    return { stories: store.stories, sources: store.sources };
+  });
+  return { added: results.reduce((n, r) => n + r.added, 0), results, errors, ...merged };
 }
 
 function getStoryOrThrow(store, id) {
   const story = store.stories.find(s => s.id === id);
-  if (!story) throw new Error("Story not found");
+  if (!story) throw new HttpError(404, "Story not found");
   story.research ||= { status: "not-started", sourceCount: 0, claimCount: 0, angles: [], approvedAngle: "", brief: {} };
   story.researchSources ||= [];
   story.claims ||= [];
@@ -284,16 +295,6 @@ async function ffprobeDuration(filePath) {
   }
 }
 
-// Escapes text for safe use inside an ffmpeg drawtext filter argument.
-function escapeDrawtext(text = "") {
-  return String(text)
-    .replace(/\\/g, "\\\\\\\\")
-    .replace(/:/g, "\\:")
-    .replace(/'/g, "\u2019")   // drawtext can't escape single quotes reliably; use a typographic apostrophe
-    .replace(/%/g, "\\%")
-    .replace(/\n/g, " ");
-}
-
 // Registers a production asset (footage / voiceover / music) on a story,
 // probing duration for audio/video and wiring up the same scene-timing +
 // caption + music-mix side effects regardless of whether the file came from
@@ -301,7 +302,7 @@ function escapeDrawtext(text = "") {
 // provenance ("creator" | "tts-edge" | "stock-pexels").
 async function registerProductionAsset(story, storyId, {
   filePath, fileName, mimeType, role, sceneId = null, requirementId = null,
-  source = "creator", wordTimings = null
+  source = "creator", wordTimings = null, extra = {}
 }) {
   const stat = await fs.stat(filePath);
   const mediaType = detectMediaType(mimeType, fileName);
@@ -322,7 +323,8 @@ async function registerProductionAsset(story, storyId, {
     source,
     sceneId,
     requirementId,
-    uploadedAt:    new Date().toISOString()
+    uploadedAt:    new Date().toISOString(),
+    ...extra
   };
 
   story.production        ||= { assets: [] };
@@ -446,7 +448,7 @@ function orientationForPreset(presetKey) {
 // Fetches a stock b-roll clip matching a text query via the Pexels Videos
 // API. Requires PEXELS_API_KEY. Picks the largest MP4 matching the target
 // orientation up to 1920px wide/tall.
-async function fetchStockFootage(query, destPath, { orientation = "landscape" } = {}) {
+async function fetchStockFootage(query, destPath, { orientation = "landscape", excludeIds = [] } = {}) {
   const apiKey = process.env.PEXELS_API_KEY;
   if (!apiKey) throw new Error("PEXELS_API_KEY is not configured on the server.");
 
@@ -471,8 +473,11 @@ async function fetchStockFootage(query, destPath, { orientation = "landscape" } 
     if (fbRes.ok) videos = (await fbRes.json()).videos || [];
   }
 
-  const video = videos[0];
-  if (!video) throw new Error(`No stock footage found for "${query}".`);
+  if (!videos.length) throw new Error(`No stock footage found for "${query}".`);
+  // Prefer a clip that is not already used elsewhere in this video / not the one being replaced.
+  const skip = new Set(excludeIds.map(String));
+  const unused = videos.filter(v => !skip.has(String(v.id)));
+  const video = unused[0] || videos[Math.floor(Math.random() * videos.length)];
 
   const files = (video.video_files || []).filter(f => f.file_type === "video/mp4");
   const maxDim = 1920;
@@ -512,14 +517,24 @@ async function runAutopilot(jobId, presetKey = "long-form") {
     if (!initial) return;
     const storyId = initial.storyId;
 
+    const snap = (await readStore()).stories.find(x => x.id === storyId);
+    if (!snap) throw new Error("Story not found.");
+    if (!(snap.research?.approvedAngle || snap.angle)) {
+      throw new Error("No approved editorial angle yet. Approve one in Research Studio or add the topic with an angle.");
+    }
+    let generated = null;
+    if (!snap.script || !(snap.script.scenes || []).length) {
+      await updateJob({ stage: "writing script" });
+      const { pkg, warning } = await generateScriptPackage(snap);
+      generated = pkg;
+      if (warning) await addWarning(`AI script unavailable, used template: ${warning}`);
+    }
+
     const prepared = await mutateStore(s => {
       const st = s.stories.find(x => x.id === storyId);
       if (!st) throw new Error("Story not found.");
-      if (!(st.research?.approvedAngle || st.angle)) {
-        throw new Error("No approved editorial angle yet — approve one in Research Studio first.");
-      }
       if (!st.script || !(st.script.scenes || []).length) {
-        st.script = draftScriptPackage(st);
+        st.script = generated || draftScriptPackage(st);
         st.status = "Script";
       }
       return {
@@ -557,6 +572,8 @@ async function runAutopilot(jobId, presetKey = "long-form") {
       }
     }
 
+    const usedStockIds = (await readStore()).stories.find(x => x.id === storyId)
+      ?.production?.assets?.map(a => a.stockVideoId).filter(Boolean) || [];
     for (let i = 0; i < scenes.length; i++) {
       if (checkCancelled()) throw new Error("Cancelled by user.");
       const scene = scenes[i];
@@ -566,13 +583,15 @@ async function runAutopilot(jobId, presetKey = "long-form") {
         try {
           const query = buildStockQuery(scene, { title: prepared.title, topic: prepared.topic });
           const dest  = path.join(dir, `${Date.now()}-stock-${scene.id}.mp4`);
-          await fetchStockFootage(query, dest, { orientation });
+          const { videoId } = await fetchStockFootage(query, dest, { orientation, excludeIds: usedStockIds });
+          usedStockIds.push(videoId);
           await mutateStore(async s => {
             const st = s.stories.find(x => x.id === storyId);
             if (!st) return;
             await registerProductionAsset(st, storyId, {
               filePath: dest, fileName: path.basename(dest), mimeType: "video/mp4",
-              role: "footage", sceneId: scene.id, source: "stock-pexels"
+              role: "footage", sceneId: scene.id, source: "stock-pexels",
+              extra: { stockVideoId: videoId, stockQuery: query }
             });
           });
         } catch (err) {
@@ -600,7 +619,7 @@ async function runAutopilot(jobId, presetKey = "long-form") {
       return rj;
     });
 
-    await _runRender(renderJob.id, storyId, safePreset);
+    await _runRender(renderJob.id, storyId, safePreset, checkCancelled);
 
     await mutateStore(s => {
       const finalRenderJob = (s.renderJobs || []).find(j => j.id === renderJob.id);
@@ -610,7 +629,7 @@ async function runAutopilot(jobId, presetKey = "long-form") {
         finalJob.error       = finalRenderJob?.status === "error" ? finalRenderJob.error : null;
         finalJob.outputUrl   = finalRenderJob?.outputUrl || null;
         finalJob.completedAt = new Date().toISOString();
-        finalJob.stage       = finalJob.status === "done" ? "complete" : "failed";
+        finalJob.stage       = finalJob.status === "done" ? "complete" : (cancelledAutopilotJobs.has(jobId) ? "cancelled" : "failed");
       }
     });
   } catch (error) {
@@ -706,22 +725,51 @@ function formatSrtTime(seconds = 0) {
   return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")},${String(rem).padStart(3, "0")}`;
 }
 
-function buildSrtForStory(story) {
-  const scenes = story.script?.scenes || [];
-  let offset = 0;
+// Mirrors _runRender: same scene selection, same skipped scenes (no footage), same
+// per-scene duration and the same crossfade overlap, so captions and chapters line up with the MP4.
+function planTimeline(story, presetKey = "long-form") {
+  const preset = RENDER_PRESETS[presetKey] || RENDER_PRESETS["long-form"];
+  const allScenes = story.script?.scenes || [];
+  const scenes = (preset.useShortHighlights && allScenes.some(sc => sc.includeInShort))
+    ? allScenes.filter(sc => sc.includeInShort)
+    : allScenes;
+  const assets = story.production?.assets || [];
+
+  const clips = [];
+  for (const scene of scenes) {
+    const hasFootage = assets.some(a => a.role === "footage" && a.sceneId === scene.id &&
+      (a.mediaType === "video" || a.mediaType === "image"));
+    if (!hasFootage) continue;
+    const voiceover = assets.find(a => a.role === "voiceover" && a.sceneId === scene.id);
+    clips.push({ scene, duration: voiceover?.duration || scene.durationSeconds || 4, start: 0 });
+  }
+
+  const crossfade = story.production?.transition === "crossfade" && clips.length > 1;
+  const minClip = clips.length ? Math.min(...clips.map(c => c.duration)) : 0;
+  const overlap = crossfade
+    ? Math.max(0.1, Math.min(Number(story.production?.transitionDuration || 0.5), minClip * 0.4))
+    : 0;
+
+  let cursor = 0;
+  clips.forEach((clip, i) => {
+    clip.start = Math.max(0, cursor - (i > 0 ? overlap : 0));
+    cursor = clip.start + clip.duration;
+  });
+  return { clips, overlap, total: cursor };
+}
+
+function buildSrtForStory(story, presetKey = "long-form") {
+  const { clips } = planTimeline(story, presetKey);
   let index = 1;
   const blocks = [];
-  for (const scene of scenes) {
-    const dur = Number(scene.durationSeconds || 0);
-    if (scene.captionsEnabled !== false) {
-      for (const cap of scene.captions || []) {
-        if (!cap.text) continue;
-        const start = offset + Number(cap.start || 0);
-        const end = offset + Number(cap.end || start + 1);
-        blocks.push(`${index++}\n${formatSrtTime(start)} --> ${formatSrtTime(end)}\n${wrapText(cap.text, 42)}\n`);
-      }
+  for (const { scene, start: sceneStart } of clips) {
+    if (scene.captionsEnabled === false) continue;
+    for (const cap of scene.captions || []) {
+      if (!cap.text) continue;
+      const start = sceneStart + Number(cap.start || 0);
+      const end   = sceneStart + Number(cap.end || (Number(cap.start || 0) + 1));
+      blocks.push(`${index++}\n${formatSrtTime(start)} --> ${formatSrtTime(end)}\n${wrapText(cap.text, 42)}\n`);
     }
-    offset += dur > 0 ? dur : 4;
   }
   return blocks.join("\n");
 }
@@ -801,17 +849,196 @@ async function fetchSourceMetadata(url) {
   }
 }
 
-async function generateResearchDraft(story) {
-  const sources = story.researchSources || [];
-  const primary = sources.filter(s => s.role === "primary").map(s => s.url);
-  const secondary = sources.filter(s => s.role === "secondary").map(s => s.url);
+// ── Gemini (optional) ────────────────────────────────────────────────────────
+// Everything below works without a key: each AI step falls back to the built-in
+// templates and reports why, so the app never blocks on the provider.
 
-  /*
-    Provider-agnostic V4:
-    - If AI_PROVIDER_URL and AI_MODEL are configured, a later adapter can call it.
-    - For now, this endpoint produces a useful structured draft without requiring
-      an API key. This keeps the app fully usable while the research UI is built.
-  */
+const GEMINI_DEFAULT_MODEL = "gemini-3.8-flash";
+
+function llmConfigured() { return Boolean(process.env.GEMINI_API_KEY); }
+
+function parseModelJson(text = "") {
+  const cleaned = String(text).trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+  return JSON.parse(cleaned);
+}
+
+async function callGemini({ system, prompt }) {
+  const key = process.env.GEMINI_API_KEY;
+  if (!key) throw new Error("GEMINI_API_KEY is not set in backend/.env.");
+  const model = process.env.GEMINI_MODEL || GEMINI_DEFAULT_MODEL;
+
+  const base = (process.env.GEMINI_BASE_URL || "https://generativelanguage.googleapis.com").replace(/\/+$/, "");
+  let res;
+  try {
+    res = await fetch(
+    `${base}/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: system }] },
+        contents: [{ role: "user", parts: [{ text: prompt }] }],
+        generationConfig: { responseMimeType: "application/json" }
+      }),
+      signal: AbortSignal.timeout(90000)
+    }
+    );
+  } catch (error) {
+    throw new Error(error?.name === "TimeoutError" ? "Gemini took too long to respond." : "Could not reach the Gemini API (network error).");
+  }
+
+  if (!res.ok) {
+    let detail = "";
+    try { detail = (await res.json())?.error?.message || ""; } catch {}
+    if (res.status === 404) {
+      throw new Error(`Gemini model "${model}" was not found or is retired. Set GEMINI_MODEL in backend/.env to a current model. ${detail}`.trim());
+    }
+    if (res.status === 400 && /api key/i.test(detail)) throw new Error("Gemini rejected the API key. Check GEMINI_API_KEY in backend/.env.");
+    if (res.status === 429) throw new Error("Gemini rate limit or quota reached. Try again shortly.");
+    throw new Error(`Gemini request failed (${res.status}). ${detail}`.trim());
+  }
+
+  const data = await res.json();
+  const text = (data.candidates?.[0]?.content?.parts || []).map(p => p.text || "").join("");
+  if (!text.trim()) throw new Error(`Gemini returned no content${data.promptFeedback?.blockReason ? ` (blocked: ${data.promptFeedback.blockReason})` : ""}.`);
+  try { return parseModelJson(text); }
+  catch { throw new Error("Gemini returned text that was not valid JSON."); }
+}
+
+// Runs an AI step and never throws: { data, error, used }.
+async function tryLLM(fn) {
+  if (!llmConfigured()) return { data: null, error: null, used: false };
+  try { return { data: await fn(), error: null, used: true }; }
+  catch (error) {
+    console.warn("Gemini step failed:", error.message);
+    return { data: null, error: error.message, used: true };
+  }
+}
+
+const LLM_SYSTEM = `You are the research and scripting assistant for a faceless tech YouTube channel aimed at developers and tech enthusiasts.
+Hard rules:
+- Use only facts present in the provided story text, attached sources and claims. Never invent numbers, quotes, dates, benchmarks, pricing or product details.
+- When the provided material does not confirm something, say it still needs verification instead of guessing.
+- Write plain spoken English suitable for text-to-speech: no markdown, no emojis, no stage directions, no URLs.
+- Reply with a single JSON object and nothing else.`;
+
+function storyContext(story) {
+  const sources = (story.researchSources || []).map(s => `- ${s.role}: ${s.title || s.url}`).join("\n") || "- none attached";
+  const claims = (story.claims || []).map(c => `- (${c.confidence}) ${c.text}`).join("\n") || "- none recorded";
+  return [
+    `TITLE: ${story.title}`,
+    `SOURCE: ${story.source} ${story.url || ""}`.trim(),
+    `SUMMARY: ${story.summary || "(no summary in the feed item)"}`,
+    `ATTACHED RESEARCH SOURCES:\n${sources}`,
+    `RECORDED CLAIMS:\n${claims}`
+  ].join("\n");
+}
+
+const str = (v, max = 4000) => String(v ?? "").replace(/\s+\n/g, "\n").trim().slice(0, max);
+const strList = (v, max, len = 200) => (Array.isArray(v) ? v : []).map(x => str(x, len)).filter(Boolean).slice(0, max);
+
+async function llmResearch(story) {
+  const out = await callGemini({
+    system: LLM_SYSTEM,
+    prompt: `${storyContext(story)}
+
+Return JSON: {"brief":{"whatHappened":"","whyMatters":"","developerImpact":"","caveats":""},"angles":[{"title":"","description":""}]}
+- brief: 2-4 sentences per field, grounded in the material above; put anything unconfirmed under caveats.
+- angles: exactly 4 distinct editorial angles for a video, each with a short title and a 1-2 sentence description.`
+  });
+  const brief = out.brief || {};
+  return {
+    brief: {
+      whatHappened: str(brief.whatHappened), whyMatters: str(brief.whyMatters),
+      developerImpact: str(brief.developerImpact), caveats: str(brief.caveats)
+    },
+    angles: (Array.isArray(out.angles) ? out.angles : [])
+      .map(a => ({ title: str(a?.title, 120), description: str(a?.description, 500) }))
+      .filter(a => a.title).slice(0, 4)
+  };
+}
+
+const SCENE_TYPES = ["cinematic", "explainer", "analysis", "demo", "conclusion"];
+
+async function llmScript(story) {
+  const research = story.research || {};
+  const settings = story.script?.settings || {};
+  const minutes = Number(settings.targetMinutes || 7);
+  const angle = research.approvedAngle || story.angle || `Explain what ${story.title} means in practice.`;
+  const words = Math.max(150, Math.round(minutes * 140));
+  const out = await callGemini({
+    system: LLM_SYSTEM,
+    prompt: `${storyContext(story)}
+BRIEF: ${JSON.stringify(research.brief || {})}
+APPROVED ANGLE: ${angle}
+AUDIENCE: ${settings.audience || "Developers and tech enthusiasts"}
+TONE: ${settings.tone || "clear-analytical"}
+TARGET LENGTH: about ${words} spoken words in total (${minutes} minutes).
+
+Write the video script as 6 to 8 scenes. The first scene is the hook, the last scene is a short call to action.
+Return JSON: {"scenes":[{"title":"","type":"cinematic|explainer|analysis|demo|conclusion","voiceover":"","onscreen":"","visual":"","visualQuery":""}]}
+- voiceover: the exact narration for that scene (2-5 sentences, spoken style).
+- onscreen: a punchy on-screen title of at most 4 words that says something specific, never generic labels like "The Catch".
+- visual: one sentence describing suitable b-roll, no invented UI text.
+- visualQuery: 2-4 concrete English keywords for a stock-video search (objects and settings, never brand names or abstract words).`
+  });
+  const scenes = (Array.isArray(out.scenes) ? out.scenes : [])
+    .map(sc => ({
+      title: str(sc?.title, 80) || "Scene",
+      type: SCENE_TYPES.includes(sc?.type) ? sc.type : "explainer",
+      voiceover: str(sc?.voiceover, 1500),
+      onscreen: str(sc?.onscreen, 40),
+      visual: str(sc?.visual, 300),
+      visualQuery: str(sc?.visualQuery, 60)
+    }))
+    .filter(sc => sc.voiceover);
+  if (scenes.length < 3) throw new Error("Gemini returned too few usable scenes.");
+  return { scenes: scenes.slice(0, 10) };
+}
+
+async function llmPublishKit(story) {
+  const narration = (story.script?.scenes || []).map(sc => sc.voiceover).filter(Boolean).join("\n").slice(0, 6000);
+  const out = await callGemini({
+    system: LLM_SYSTEM,
+    prompt: `${storyContext(story)}
+ANGLE: ${story.research?.approvedAngle || story.angle || ""}
+SCRIPT:\n${narration}
+
+Return JSON: {"titles":[""],"description":"","tags":[""],"hashtags":[""],"shortsTitle":"","tiktokCaption":"","pinnedComment":""}
+- titles: 5 YouTube title options, each under 70 characters, honest (no clickbait claims the script does not support).
+- description: 2 short paragraphs summarising the video, WITHOUT timestamps or links (they are added separately).
+- tags: up to 12 search tags. hashtags: 3 to 5 starting with #.
+- shortsTitle: under 60 characters. tiktokCaption: under 150 characters plus 2-3 hashtags.
+- pinnedComment: one engaging question for viewers.`
+  });
+  return {
+    titles: strList(out.titles, 5, 100),
+    description: str(out.description, 4500),
+    tags: strList(out.tags, 15, 40),
+    hashtags: strList(out.hashtags, 5, 40).map(h => (h.startsWith("#") ? h : `#${h.replace(/\s+/g, "")}`)),
+    shortsTitle: str(out.shortsTitle, 80),
+    tiktokCaption: str(out.tiktokCaption, 220),
+    pinnedComment: str(out.pinnedComment, 300)
+  };
+}
+
+
+// ── Research, angles, script (AI when available, templates otherwise) ───────
+
+const ANGLE_TEMPLATES = (story) => ([
+  { title: "What this actually changes",
+    description: `Move beyond the announcement and explain what ${story.title} changes for developers or tech users in practice.` },
+  { title: "The developer impact",
+    description: `Focus on workflow, tooling, APIs, productivity and limitations. Show a concrete use case and who benefits.` },
+  { title: "Hype vs reality",
+    description: `Separate the strongest verified facts from marketing language and explain what remains uncertain or limited.` }
+]);
+
+function applyResearchDraft(story, ai = null) {
+  const sources = story.researchSources || [];
+  const primary = sources.filter(x => x.role === "primary").length;
+  const secondary = sources.filter(x => x.role === "secondary").length;
+
   const fallbackBrief = {
     whatHappened: story.summary || `${story.title} was detected from ${story.source}. Verify the original announcement before publication.`,
     whyMatters: `Explain the practical significance of ${story.title}, then connect it to the needs of the target audience rather than repeating the headline.`,
@@ -819,102 +1046,216 @@ async function generateResearchDraft(story) {
     caveats: "Distinguish verified facts from interpretation. Check dates, availability, pricing, regional limitations, benchmarks and marketing claims."
   };
 
-  const angleTemplates = [
-    {
-      title: "What this actually changes",
-      description: `Move beyond the announcement and explain what ${story.title} changes for developers or tech users in practice.`
-    },
-    {
-      title: "The developer impact",
-      description: `Focus on workflow, tooling, APIs, productivity and limitations. Show a concrete use case and who benefits.`
-    },
-    {
-      title: "Hype vs reality",
-      description: `Separate the strongest verified facts from marketing language and explain what remains uncertain or limited.`
-    }
-  ];
+  const keepBrief  = story.research?.brief && Object.keys(story.research.brief).length;
+  const keepAngles = story.research?.angles?.length;
+  const aiBrief  = !keepBrief  && ai?.brief?.whatHappened;
+  const aiAngles = !keepAngles && ai?.angles?.length;
 
   story.research = {
     ...(story.research || {}),
     status: "draft",
-    aiGenerated: false,
+    aiGenerated: Boolean(aiBrief || aiAngles),
     generatedAt: new Date().toISOString(),
     sourceCount: sources.length,
     claimCount: (story.claims || []).length,
-    brief: story.research?.brief && Object.keys(story.research.brief).length
-      ? story.research.brief
-      : fallbackBrief,
-    angles: story.research?.angles?.length ? story.research.angles : angleTemplates,
-    sourceSummary: { primary: primary.length, secondary: secondary.length }
+    brief:  keepBrief  ? story.research.brief  : (aiBrief  ? ai.brief  : fallbackBrief),
+    angles: keepAngles ? story.research.angles : (aiAngles ? ai.angles : ANGLE_TEMPLATES(story)),
+    sourceSummary: { primary, secondary }
   };
-
   return story;
 }
 
-async function generateAngles(story) {
+function applyAngles(story, ai = null) {
   story.research ||= { status: "draft", angles: [], brief: {} };
-  story.research.angles = [
-    {
-      title: "Explain the real change",
-      description: `Translate ${story.title} into a simple before-and-after story and demonstrate what is different.`
-    },
-    {
-      title: "What developers should do now",
-      description: `Turn the news into practical decisions: who should test it, who should wait, and what to watch.`
-    },
-    {
-      title: "The overlooked limitation",
-      description: `Focus on an important limitation, dependency or unanswered question that a headline summary would miss.`
-    },
-    {
-      title: "How it compares",
-      description: `Compare the new development with the most relevant existing approach and explain the trade-offs.`
-    }
+  story.research.angles = ai?.angles?.length ? ai.angles : [
+    { title: "Explain the real change",
+      description: `Translate ${story.title} into a simple before-and-after story and demonstrate what is different.` },
+    { title: "What developers should do now",
+      description: `Turn the news into practical decisions: who should test it, who should wait, and what to watch.` },
+    { title: "The overlooked limitation",
+      description: `Focus on an important limitation, dependency or unanswered question that a headline summary would miss.` },
+    { title: "How it compares",
+      description: `Compare the new development with the most relevant existing approach and explain the trade-offs.` }
   ];
   story.research.status = "draft";
   return story;
 }
 
+// Template script. When `llm` ({ scenes }) is passed, the scenes come from the model instead.
+function draftScriptPackage(story, llm = null) {
+  const research = story.research || {};
+  const brief = research.brief || {};
+  const angle = research.approvedAngle || story.angle || `Explain what ${story.title} means in practice.`;
+  const target = Number(story.script?.settings?.targetMinutes || 7);
+  const tone = story.script?.settings?.tone || "clear-analytical";
+  const audience = story.script?.settings?.audience || "Developers and tech enthusiasts";
 
-function draftScriptPackage(story) {
-  const research=story.research||{};
-  const brief=research.brief||{};
-  const angle=research.approvedAngle||story.angle||`Explain what ${story.title} means in practice.`;
-  const target=Number(story.script?.settings?.targetMinutes||7);
-  const tone=story.script?.settings?.tone||"clear-analytical";
-  const audience=story.script?.settings?.audience||"Developers and tech enthusiasts";
-  const hook=`Something important just happened in tech, but the headline is only half the story. Today we're breaking down ${story.title.toLowerCase()}, what actually changed, and why it matters for ${audience.toLowerCase()}.`;
-  const narration=[
-    `Let's start with what happened. ${brief.whatHappened||story.summary||`The story centers on ${story.title}.`}`,
-    `The reason this matters is simple: ${brief.whyMatters||`the development could change how people build, use, or think about technology.`}`,
-    `For developers, the practical question is what changes in the workflow. ${brief.developerImpact||`That means looking at the tools involved, the available APIs or products, the cost and performance trade-offs, and what can actually be tested today.`}`,
-    `There is also a second question: what are we not being told by the headline? ${brief.caveats||`That means separating verified facts from marketing language and being clear about limitations, availability and unanswered questions.`}`,
-    `Our angle for this video is: ${angle}`,
-    `So rather than treating this as just another technology launch, the useful takeaway is to understand what changes now, what does not, and what developers should watch next.`
-  ].join("\n\n");
-  const outro=`If this breakdown helped you understand what changed and why it matters, subscribe for more practical AI and developer technology explainers.`;
-  return {status:"draft",aiGenerated:false,generatedAt:new Date().toISOString(),settings:{...(story.script?.settings||{}),targetMinutes:target,tone,audience,approvedAngle:angle},title:story.title,hook,narration,outro,durationMinutes:target,scenes:buildScenes(story,{hook,narration,outro,target})};
+  let hook, narration, outro, scenes;
+  if (llm?.scenes?.length) {
+    hook = llm.scenes[0].voiceover;
+    outro = llm.scenes.length > 1 ? llm.scenes[llm.scenes.length - 1].voiceover : "";
+    narration = llm.scenes.slice(1, -1).map(sc => sc.voiceover).join("\n\n");
+    scenes = buildScenesFromLLM(story, llm.scenes);
+  } else {
+    hook = `Something important just happened in tech, but the headline is only half the story. Today we're breaking down ${story.title.toLowerCase()}, what actually changed, and why it matters for ${audience.toLowerCase()}.`;
+    narration = [
+      `Let's start with what happened. ${brief.whatHappened || story.summary || `The story centers on ${story.title}.`}`,
+      `The reason this matters is simple: ${brief.whyMatters || `the development could change how people build, use, or think about technology.`}`,
+      `For developers, the practical question is what changes in the workflow. ${brief.developerImpact || `That means looking at the tools involved, the available APIs or products, the cost and performance trade-offs, and what can actually be tested today.`}`,
+      `There is also a second question: what are we not being told by the headline? ${brief.caveats || `That means separating verified facts from marketing language and being clear about limitations, availability and unanswered questions.`}`,
+      `Our angle for this video is: ${angle}`,
+      `So rather than treating this as just another technology launch, the useful takeaway is to understand what changes now, what does not, and what developers should watch next.`
+    ].join("\n\n");
+    outro = `If this breakdown helped you understand what changed and why it matters, subscribe for more practical AI and developer technology explainers.`;
+    scenes = buildScenes(story, { hook, narration, outro, target });
+  }
+
+  return {
+    status: "draft",
+    aiGenerated: Boolean(llm?.scenes?.length),
+    generatedAt: new Date().toISOString(),
+    settings: { ...(story.script?.settings || {}), targetMinutes: target, tone, audience, approvedAngle: angle },
+    title: story.title, hook, narration, outro, durationMinutes: target, scenes
+  };
 }
-function buildScenes(story,script) {
-  const baseKeywords = extractTopicKeywords(story.title || "", 3);
-  const chunks=[
-    {title:"The hook",type:"cinematic",voiceover:script.hook,visual:`Fast, cinematic introduction to ${story.title}; modern technology newsroom mood; no text baked into the image.`,onscreen:"WHAT JUST CHANGED?",visualQuery:`${baseKeywords} technology`.trim(),assetSource:"Flow"},
-    {title:"What happened",type:"explainer",voiceover:(story.research?.brief?.whatHappened||story.summary||script.narration.split("\n\n")[0]),visual:`Clean technology explainer visuals for ${story.title}; use abstract product and developer imagery, avoid invented UI details.`,onscreen:"WHAT HAPPENED",visualQuery:`${baseKeywords} software screen`.trim(),assetSource:"Flow"},
-    {title:"Why it matters",type:"analysis",voiceover:story.research?.brief?.whyMatters||"Explain the practical significance.",visual:`Developer-focused visual showing the practical consequence of the technology; realistic workstation and software workflow.`,onscreen:"WHY IT MATTERS",visualQuery:"developer coding workstation",assetSource:"Flow"},
-    {title:"Developer impact",type:"demo",voiceover:story.research?.brief?.developerImpact||"Show the concrete developer impact.",visual:`Actual screen recording or official product demonstration should be used here where available.`,onscreen:"FOR DEVELOPERS",visualQuery:"software engineer computer",assetSource:"Creator footage / official source"},
-    {title:"Limits and caveats",type:"analysis",voiceover:story.research?.brief?.caveats||"Explain limitations and uncertainty.",visual:`Minimal, serious visual metaphor for limitations, trade-offs and uncertainty.`,onscreen:"THE CATCH",visualQuery:"data center servers technology",assetSource:"Flow"},
-    {title:"What to do next",type:"conclusion",voiceover:script.outro,visual:`Confident closing shot of a developer finishing a technology project; subtle cinematic motion.`,onscreen:"WHAT SHOULD YOU DO?",visualQuery:"modern tech office workspace",assetSource:"Flow"}
-  ];
-  return chunks.map((scene,i)=>({
-    id:crypto.randomUUID(),title:scene.title,type:scene.type,duration:i===0?"0:00–0:15":`Scene ${i+1}`,
-    voiceover:scene.voiceover,visual:scene.visual,onscreen:scene.onscreen,visualQuery:scene.visualQuery,assetSource:scene.assetSource,
-    assetRequirements:[{id:"visual",type:scene.assetSource.includes("Creator")?"screen-recording":"b-roll",description:scene.visual,source:scene.assetSource,required:true,completed:false}],
-    flowPrompts:scene.assetSource.includes("Flow")?[`Cinematic technology video shot for a faceless YouTube explainer: ${scene.visual}. Realistic, polished, professional, no logos unless provided, no fabricated readable UI text, 16:9, natural motion, clean composition.`]:[]
+
+// Builds a script package, asking Gemini first when configured. Returns { pkg, warning }.
+async function generateScriptPackage(story) {
+  const ai = await tryLLM(() => llmScript(story));
+  return { pkg: draftScriptPackage(story, ai.data), warning: ai.error };
+}
+
+function finalizeScenes(chunks) {
+  return chunks.map((scene, i) => ({
+    id: crypto.randomUUID(), title: scene.title, type: scene.type,
+    duration: i === 0 ? "0:00–0:15" : `Scene ${i + 1}`,
+    voiceover: scene.voiceover, visual: scene.visual, onscreen: scene.onscreen,
+    visualQuery: scene.visualQuery, assetSource: scene.assetSource,
+    assetRequirements: [{
+      id: "visual", type: scene.assetSource.includes("Creator") ? "screen-recording" : "b-roll",
+      description: scene.visual, source: scene.assetSource, required: true, completed: false
+    }],
+    flowPrompts: scene.assetSource.includes("Flow")
+      ? [`Cinematic technology video shot for a faceless YouTube explainer: ${scene.visual}. Realistic, polished, professional, no logos unless provided, no fabricated readable UI text, 16:9, natural motion, clean composition.`]
+      : []
   }));
 }
 
+function buildScenesFromLLM(story, llmScenes) {
+  return finalizeScenes(llmScenes.map(sc => ({
+    title: sc.title,
+    type: sc.type,
+    voiceover: sc.voiceover,
+    visual: sc.visual || `Relevant b-roll for ${sc.title}; no text baked into the image.`,
+    onscreen: sc.onscreen || sc.title.toUpperCase(),
+    visualQuery: sc.visualQuery || buildStockQuery({ type: sc.type, onscreen: sc.onscreen }, story),
+    assetSource: sc.type === "demo" ? "Creator footage / official source" : "Flow"
+  })));
+}
+
+function buildScenes(story, script) {
+  const baseKeywords = extractTopicKeywords(story.title || "", 3);
+  const brief = story.research?.brief || {};
+  return finalizeScenes([
+    { title: "The hook", type: "cinematic", voiceover: script.hook,
+      visual: `Fast, cinematic introduction to ${story.title}; modern technology newsroom mood; no text baked into the image.`,
+      onscreen: "WHAT JUST CHANGED?", visualQuery: `${baseKeywords} technology`.trim(), assetSource: "Flow" },
+    { title: "What happened", type: "explainer",
+      voiceover: brief.whatHappened || story.summary || script.narration.split("\n\n")[0],
+      visual: `Clean technology explainer visuals for ${story.title}; use abstract product and developer imagery, avoid invented UI details.`,
+      onscreen: "WHAT HAPPENED", visualQuery: `${baseKeywords} software screen`.trim(), assetSource: "Flow" },
+    { title: "Why it matters", type: "analysis", voiceover: brief.whyMatters || "Explain the practical significance.",
+      visual: `Developer-focused visual showing the practical consequence of the technology; realistic workstation and software workflow.`,
+      onscreen: "WHY IT MATTERS", visualQuery: "developer coding workstation", assetSource: "Flow" },
+    { title: "Developer impact", type: "demo", voiceover: brief.developerImpact || "Show the concrete developer impact.",
+      visual: `Actual screen recording or official product demonstration should be used here where available.`,
+      onscreen: "FOR DEVELOPERS", visualQuery: "software engineer computer", assetSource: "Creator footage / official source" },
+    { title: "Limits and caveats", type: "analysis", voiceover: brief.caveats || "Explain limitations and uncertainty.",
+      visual: `Minimal, serious visual metaphor for limitations, trade-offs and uncertainty.`,
+      onscreen: "THE CATCH", visualQuery: "data center servers technology", assetSource: "Flow" },
+    { title: "What to do next", type: "conclusion", voiceover: script.outro,
+      visual: `Confident closing shot of a developer finishing a technology project; subtle cinematic motion.`,
+      onscreen: "WHAT SHOULD YOU DO?", visualQuery: "modern tech office workspace", assetSource: "Flow" }
+  ]);
+}
+
+// ── Publish kit ──────────────────────────────────────────────────────────────
+
+function formatChapterTime(seconds) {
+  const t = Math.max(0, Math.round(seconds));
+  const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), sec = t % 60;
+  return h ? `${h}:${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}` : `${m}:${String(sec).padStart(2, "0")}`;
+}
+
+// YouTube chapters need 3+ entries, the first at 0:00, each at least 10 seconds long.
+function buildChapters(story, presetKey = "long-form") {
+  const { clips } = planTimeline(story, presetKey);
+  if (clips.length < 3 || clips.some(c => c.duration < 10)) return [];
+  return clips.map(c => ({ time: formatChapterTime(c.start), title: c.scene.title || "Scene" }));
+}
+
+function fallbackPublishKit(story) {
+  const brief = story.research?.brief || {};
+  const topic = (story.topic || "Tech").replace(/\s+/g, "");
+  const tags = [...new Set([
+    ...extractTopicKeywords(story.title, 6).split(" "), (story.topic || "").toLowerCase(), "tech news", "developers"
+  ].filter(Boolean))].slice(0, 12);
+  return {
+    titles: [story.title.slice(0, 70)],
+    description: [brief.whatHappened || story.summary, brief.whyMatters].filter(Boolean).join("\n\n"),
+    tags,
+    hashtags: [`#${topic}`, "#TechNews", "#Developers"],
+    shortsTitle: story.title.slice(0, 60),
+    tiktokCaption: `${story.title.slice(0, 110)} #tech #${topic.toLowerCase()}`,
+    pinnedComment: "What would you want to see tested first? Tell me below."
+  };
+}
+
+function assemblePublishKit(story, ai) {
+  const base = ai || fallbackPublishKit(story);
+  const chapters = buildChapters(story);
+  const parts = [base.description];
+  if (chapters.length) parts.push("Chapters:\n" + chapters.map(c => `${c.time} ${c.title}`).join("\n"));
+  if (story.url) parts.push(`Source: ${story.url}`);
+  return {
+    ...base,
+    selectedTitle: base.titles?.[0] || story.title,
+    description: parts.filter(Boolean).join("\n\n"),
+    chapters,
+    aiGenerated: Boolean(ai),
+    generatedAt: new Date().toISOString()
+  };
+}
+
+// ── Manual topics (no RSS) ───────────────────────────────────────────────────
+
+const TOPICS = ["AI", "Developer", "Startups", "Cloud", "Cybersecurity", "Hardware"];
+
+function createManualStory(data) {
+  const title = decodeHtmlEntities(String(data.title || "")).replace(/\s+/g, " ").trim().slice(0, 200);
+  const summary = String(data.summary || "").trim().slice(0, 4000);
+  const url = String(data.url || "").trim();
+  const angle = String(data.angle || "").trim().slice(0, 600) ||
+    `Explain what ${title} means in practice, who it affects, and what to do next.`;
+  const id = crypto.randomUUID();
+  return {
+    id, title,
+    source: "Manual", sourceId: "manual", url,
+    publishedAt: new Date().toISOString(),
+    topic: TOPICS.includes(data.topic) ? data.topic : inferTopic(`${title} ${summary}`),
+    summary, angle,
+    score: scoreStory({ title, summary }),
+    status: "New",
+    fingerprint: `manual|${id}`,
+    importedAt: new Date().toISOString(),
+    research: { status: "not-started", sourceCount: 0, claimCount: 0, angles: [], approvedAngle: angle, brief: {} },
+    researchSources: [],
+    claims: []
+  };
+}
+
 // Async FFmpeg worker — reads fresh story state and updates only its job record via mutateStore.
-async function _runRender(jobId, storyId, presetKey) {
+async function _runRender(jobId, storyId, presetKey, isCancelled = () => false) {
   const updateJob = (patch) => mutateStore(s => {
     const j = (s.renderJobs || []).find(x => x.id === jobId);
     if (j) Object.assign(j, patch);
@@ -957,6 +1298,7 @@ async function _runRender(jobId, storyId, presetKey) {
     // ── Step 1: render each scene to its own normalized clip ──
     const sceneClips = [];
     for (let i = 0; i < scenes.length; i++) {
+      if (isCancelled()) throw new Error("Cancelled by user.");
       const scene = scenes[i];
       const footageAsset =
         assets.find(a => a.role === "footage" && a.sceneId === scene.id && a.mediaType === "video") ||
@@ -1002,6 +1344,7 @@ async function _runRender(jobId, storyId, presetKey) {
       return await updateJob({ status: "error", error: "No scenes could be rendered — every scene is missing footage.", progress: 0, warnings });
     }
 
+    if (isCancelled()) throw new Error("Cancelled by user.");
     // ── Step 2: concatenate scene clips (plain cut, or crossfade transition) ──
     const transition = story.production?.transition || "cut";
     const minClipDuration = Math.min(...sceneClips.map(c => c.duration));
@@ -1113,7 +1456,9 @@ async function handleApi(req, res) {
       service: "akolis-tech-studio-api",
       version: "0.7.0",
       time: new Date().toISOString(),
-      ffmpeg: ffmpeg ? { detected: true, version: ffmpeg } : { detected: false, version: null }
+      ffmpeg: ffmpeg ? { detected: true, version: ffmpeg } : { detected: false, version: null },
+      ai: { provider: "gemini", configured: llmConfigured(), model: process.env.GEMINI_MODEL || GEMINI_DEFAULT_MODEL },
+      stock: { provider: "pexels", configured: Boolean(process.env.PEXELS_API_KEY) }
     });
   }
 
@@ -1169,14 +1514,18 @@ async function handleApi(req, res) {
     return json(res, 200, story);
   }
   if (storyMatch && req.method === "PATCH") {
-    const story = getStoryOrThrow(store, decodeURIComponent(storyMatch[1]));
+    const storyId = decodeURIComponent(storyMatch[1]);
     const data = await body(req);
-    if (typeof data.angle === "string") story.angle = data.angle;
-    if (typeof data.status === "string") story.status = data.status;
-    if (data.research)   story.research   = { ...story.research,              ...data.research };
-    if (data.script)     story.script     = { ...(story.script     || {}),    ...data.script };
-    if (data.production) story.production = { ...(story.production || {}),    ...data.production };
-    await writeStore(store);
+    const story = await mutateStore(s => {
+      const st = getStoryOrThrow(s, storyId);
+      if (typeof data.angle === "string") st.angle = data.angle;
+      if (typeof data.status === "string") st.status = data.status;
+      if (data.research)   st.research   = { ...st.research,           ...data.research };
+      if (data.script)     st.script     = { ...(st.script     || {}), ...data.script };
+      if (data.production) st.production = { ...(st.production || {}), ...data.production };
+      if (data.publishKit) st.publishKit = { ...(st.publishKit || {}), ...data.publishKit };
+      return st;
+    });
     return json(res, 200, story);
   }
 
@@ -1243,39 +1592,83 @@ async function handleApi(req, res) {
     return json(res, 200, story);
   }
 
+  // AI steps run outside the store lock (they can take many seconds) and only the result is written inside it.
   const researchGenerateMatch = pathname.match(/^\/api\/stories\/([^/]+)\/research\/generate$/);
   if (researchGenerateMatch && req.method === "POST") {
-    const story = getStoryOrThrow(store, decodeURIComponent(researchGenerateMatch[1]));
-    const updated = await generateResearchDraft(story);
-    await writeStore(store);
-    return json(res, 200, updated);
+    const id = decodeURIComponent(researchGenerateMatch[1]);
+    const snap = getStoryOrThrow(store, id);
+    const ai = await tryLLM(() => llmResearch(snap));
+    const updated = await mutateStore(s => applyResearchDraft(getStoryOrThrow(s, id), ai.data));
+    return json(res, 200, { ...updated, llmWarning: ai.error });
   }
 
   const angleGenerateMatch = pathname.match(/^\/api\/stories\/([^/]+)\/angles\/generate$/);
   if (angleGenerateMatch && req.method === "POST") {
-    const story = getStoryOrThrow(store, decodeURIComponent(angleGenerateMatch[1]));
-    const updated = await generateAngles(story);
-    await writeStore(store);
-    return json(res, 200, updated);
+    const id = decodeURIComponent(angleGenerateMatch[1]);
+    const snap = getStoryOrThrow(store, id);
+    const ai = await tryLLM(() => llmResearch(snap));
+    const updated = await mutateStore(s => applyAngles(getStoryOrThrow(s, id), ai.data));
+    return json(res, 200, { ...updated, llmWarning: ai.error });
   }
-
 
   const scriptGenerateMatch = pathname.match(/^\/api\/stories\/([^/]+)\/script\/generate$/);
   if (scriptGenerateMatch && req.method === "POST") {
-    const story = getStoryOrThrow(store, decodeURIComponent(scriptGenerateMatch[1]));
-    story.script = draftScriptPackage(story);
-    story.status = "Script";
-    await writeStore(store);
-    return json(res, 200, story);
+    const id = decodeURIComponent(scriptGenerateMatch[1]);
+    const snap = getStoryOrThrow(store, id);
+    const { pkg, warning } = await generateScriptPackage(snap);
+    const updated = await mutateStore(s => {
+      const st = getStoryOrThrow(s, id);
+      st.script = pkg;
+      st.status = "Script";
+      return st;
+    });
+    return json(res, 200, { ...updated, llmWarning: warning });
   }
 
   const sceneGenerateMatch = pathname.match(/^\/api\/stories\/([^/]+)\/script\/scenes\/generate$/);
   if (sceneGenerateMatch && req.method === "POST") {
-    const story = getStoryOrThrow(store, decodeURIComponent(sceneGenerateMatch[1]));
-    story.script ||= draftScriptPackage(story);
-    story.script.scenes = buildScenes(story, story.script);
-    await writeStore(store);
-    return json(res, 200, story);
+    const id = decodeURIComponent(sceneGenerateMatch[1]);
+    const snap = getStoryOrThrow(store, id);
+    // AI-written scripts get fresh AI scenes; template scripts keep rebuilding from the template.
+    const { pkg, warning } = (snap.script?.aiGenerated || !snap.script)
+      ? await generateScriptPackage(snap)
+      : { pkg: null, warning: null };
+    const updated = await mutateStore(s => {
+      const st = getStoryOrThrow(s, id);
+      if (pkg) {
+        st.script = st.script ? { ...st.script, scenes: pkg.scenes } : pkg;
+      } else {
+        st.script.scenes = buildScenes(st, st.script);
+      }
+      return st;
+    });
+    return json(res, 200, { ...updated, llmWarning: warning });
+  }
+
+  // Start a video from any idea, without an RSS item or the research detour.
+  if (req.method === "POST" && pathname === "/api/stories") {
+    const data = await body(req);
+    if (!String(data.title || "").trim()) return json(res, 400, { error: "title is required" });
+    const story = createManualStory(data);
+    await mutateStore(s => { s.stories.unshift(story); });
+    return json(res, 201, story);
+  }
+
+  const publishKitMatch = pathname.match(/^\/api\/stories\/([^/]+)\/publish-kit$/);
+  if (publishKitMatch && req.method === "POST") {
+    const id = decodeURIComponent(publishKitMatch[1]);
+    const snap = getStoryOrThrow(store, id);
+    if (!(snap.script?.scenes || []).length) {
+      return json(res, 400, { error: "Generate a script first. The publish kit is built from it." });
+    }
+    const ai = await tryLLM(() => llmPublishKit(snap));
+    const kit = assemblePublishKit(snap, ai.data);
+    const updated = await mutateStore(s => {
+      const st = getStoryOrThrow(s, id);
+      st.publishKit = kit;
+      return st;
+    });
+    return json(res, 200, { ...updated, llmWarning: ai.error });
   }
 
   if (req.method === "POST" && pathname === "/api/feeds/refresh")
@@ -1365,15 +1758,17 @@ async function handleApi(req, res) {
     // role: 'footage' (default, video/image b-roll) | 'voiceover' (per-scene narration audio) | 'music' (global background track)
     const role = ["footage", "voiceover", "music"].includes(uploaded.meta.role) ? uploaded.meta.role : "footage";
 
-    await registerProductionAsset(story, storyId, {
-      filePath: dest, fileName: filename, mimeType, role,
-      sceneId:       uploaded.meta.sceneId       || null,
-      requirementId: uploaded.meta.requirementId || null,
-      source: "creator"
+    const updated = await mutateStore(async s => {
+      const st = getStoryOrThrow(s, storyId);
+      await registerProductionAsset(st, storyId, {
+        filePath: dest, fileName: filename, mimeType, role,
+        sceneId:       uploaded.meta.sceneId       || null,
+        requirementId: uploaded.meta.requirementId || null,
+        source: "creator"
+      });
+      return st;
     });
-
-    await writeStore(store);
-    return json(res, 200, story);
+    return json(res, 200, updated);
   }
 
   // Update global music mix settings (volume / enabled) without re-uploading.
@@ -1449,7 +1844,8 @@ async function handleApi(req, res) {
       const dest        = path.join(dir, `${Date.now()}-stock-${scene.id}.mp4`);
       const query       = String(data.query || "").trim() || buildStockQuery(scene, story);
       const orientation = data.orientation || "landscape";
-      await fetchStockFootage(query, dest, { orientation });
+      const usedIds = (story.production?.assets || []).map(a => a.stockVideoId).filter(Boolean);
+      const { videoId } = await fetchStockFootage(query, dest, { orientation, excludeIds: usedIds });
       const updated = await mutateStore(async s => {
         const st = getStoryOrThrow(s, storyId);
         const sc = (st.script?.scenes || []).find(x => x.id === sceneId);
@@ -1459,7 +1855,8 @@ async function handleApi(req, res) {
         }
         await registerProductionAsset(st, st.id, {
           filePath: dest, fileName: path.basename(dest), mimeType: "video/mp4",
-          role: "footage", sceneId, source: "stock-pexels"
+          role: "footage", sceneId, source: "stock-pexels",
+          extra: { stockVideoId: videoId, stockQuery: query }
         });
         return st;
       });
@@ -1473,9 +1870,10 @@ async function handleApi(req, res) {
   const srtMatch = pathname.match(/^\/api\/stories\/([^/]+)\/captions\.srt$/);
   if (srtMatch && req.method === "GET") {
     const story = getStoryOrThrow(store, decodeURIComponent(srtMatch[1]));
-    const srt   = buildSrtForStory(story);
+    const format = RENDER_PRESETS[url.searchParams.get("format")] ? url.searchParams.get("format") : "long-form";
+    const srt   = buildSrtForStory(story, format);
     res.writeHead(200, {
-      "Content-Type": "text/plain; charset=utf-8",
+      "Content-Type": "application/x-subrip; charset=utf-8",
       "Content-Disposition": `attachment; filename="${story.id}-captions.srt"`,
       "Access-Control-Allow-Origin": "*"
     });
@@ -1609,22 +2007,6 @@ async function handleApi(req, res) {
     }
   }
 
-  // ── Media serving with HTTP Range support for smooth <video>/<audio> seeking ──
-
-  if (req.method === "GET" && pathname.startsWith("/media/uploads/")) {
-    const rel  = decodeURIComponent(pathname.replace("/media/uploads/", ""));
-    const safe = path.normalize(path.join(UPLOADS_DIR, rel));
-    if (!safe.startsWith(UPLOADS_DIR)) return json(res, 403, { error: "Forbidden" });
-    return streamMediaFile(req, res, safe);
-  }
-
-  if (req.method === "GET" && pathname.startsWith("/media/renders/")) {
-    const rel  = decodeURIComponent(pathname.replace("/media/renders/", ""));
-    const safe = path.normalize(path.join(RENDERS_DIR, rel));
-    if (!safe.startsWith(RENDERS_DIR)) return json(res, 403, { error: "Forbidden" });
-    return streamMediaFile(req, res, safe);
-  }
-
   return json(res, 404, { error: "API route not found" });
 }
 
@@ -1677,32 +2059,46 @@ async function streamMediaFile(req, res, filePath) {
   return createReadStream(filePath).pipe(res);
 }
 
+function isInside(base, target) {
+  const rel = path.relative(base, target);
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+// Only the browser app is served as static files. Everything else under the repo
+// (backend/.env, backend/data/store.json, backend/server.js, logs, .git) stays private.
+function isPublicStaticPath(pathname) {
+  if (pathname === "/index.html" || pathname === "/styles.css" || pathname === "/favicon.ico") return true;
+  return /^\/js\/[\w.-]+\.js$/.test(pathname);
+}
+
 async function serveFile(req, res) {
-  let pathname = decodeURIComponent(new URL(req.url, "http://localhost").pathname);
+  let pathname;
+  try { pathname = decodeURIComponent(new URL(req.url, "http://localhost").pathname); }
+  catch { return json(res, 400, { error: "Bad request path" }); }
+
   if (pathname.startsWith("/media/uploads/")) {
-    const rel = pathname.replace("/media/uploads/", "");
-    const safe = path.normalize(path.join(UPLOADS_DIR, rel));
-    if (!safe.startsWith(UPLOADS_DIR)) return json(res, 403, { error: "Forbidden" });
+    const safe = path.normalize(path.join(UPLOADS_DIR, pathname.slice("/media/uploads/".length)));
+    if (!isInside(UPLOADS_DIR, safe)) return json(res, 403, { error: "Forbidden" });
     return streamMediaFile(req, res, safe);
   }
   if (pathname.startsWith("/media/renders/")) {
-    const rel = pathname.replace("/media/renders/", "");
-    const safe = path.normalize(path.join(RENDERS_DIR, rel));
-    if (!safe.startsWith(RENDERS_DIR)) return json(res, 403, { error: "Forbidden" });
+    const safe = path.normalize(path.join(RENDERS_DIR, pathname.slice("/media/renders/".length)));
+    if (!isInside(RENDERS_DIR, safe)) return json(res, 403, { error: "Forbidden" });
     return streamMediaFile(req, res, safe);
   }
+
   if (pathname === "/") pathname = "/index.html";
+  if (!isPublicStaticPath(pathname)) return json(res, 404, { error: "Not found" });
   const safe = path.normalize(path.join(ROOT, pathname));
-  if (!safe.startsWith(ROOT)) return json(res, 403, { error: "Forbidden" });
+  if (!isInside(ROOT, safe)) return json(res, 403, { error: "Forbidden" });
   try {
     const file = await fs.readFile(safe);
     const type = {
       ".html": "text/html; charset=utf-8",
       ".css": "text/css; charset=utf-8",
-      ".js": "text/javascript; charset=utf-8",
-      ".json": "application/json; charset=utf-8"
+      ".js": "text/javascript; charset=utf-8"
     }[path.extname(safe).toLowerCase()] || "application/octet-stream";
-    res.writeHead(200, { "Content-Type": type });
+    res.writeHead(200, { "Content-Type": type, "Cache-Control": "no-cache" });
     res.end(file);
   } catch {
     return json(res, 404, { error: "Not found" });
@@ -1716,7 +2112,8 @@ http.createServer(async (req, res) => {
     if (req.url.startsWith("/api/")) await handleApi(req, res);
     else await serveFile(req, res);
   } catch (error) {
+    if (error instanceof HttpError) return json(res, error.status, { error: error.message });
     console.error(error);
     json(res, 500, { error: "Internal server error", detail: error.message });
   }
-}).listen(PORT, () => console.log(`Akolis Tech Studio API running at http://localhost:${PORT}`));
+}).listen(PORT, HOST, () => console.log(`Akolis Tech Studio running at http://${HOST === "127.0.0.1" ? "localhost" : HOST}:${PORT}`));

@@ -15,6 +15,7 @@
       <p class="topbar-subtitle">Discover → Research → Produce → Repurpose → Publish</p>
     </div>
     <div class="topbar-actions">
+      <button id="newTopicBtn" class="primary-btn">+ New Topic</button>
       <button id="addSourceBtn" class="secondary-btn">+ Add Source</button>
       <button id="refreshFeedsBtn" class="primary-btn">↻ Refresh Feeds</button>
     </div>
@@ -103,6 +104,41 @@
           </select>
         </label>
         <button class="primary-btn" type="submit">Create Project</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="newTopicModal" class="modal hidden" aria-hidden="true">
+    <div class="modal-card">
+      <button class="close-btn" data-close="newTopicModal" aria-label="Close">×</button>
+      <span class="eyebrow">NEW TOPIC</span>
+      <h2>Start a video from any idea</h2>
+      <form id="newTopicForm">
+        <label>
+          Topic / working title
+          <input id="newTopicTitle" required maxlength="200" placeholder="e.g. Why Rust is replacing C in build tools">
+        </label>
+        <label>
+          Key facts and notes
+          <textarea id="newTopicNotes" rows="5" placeholder="Paste the facts, quotes and numbers you want covered. The AI script only uses what is written here, so add what you know."></textarea>
+        </label>
+        <label>
+          Angle (optional)
+          <input id="newTopicAngle" maxlength="600" placeholder="Leave blank for a sensible default. You can edit it later.">
+        </label>
+        <label>
+          Source link (optional)
+          <input id="newTopicUrl" type="url" placeholder="https://...">
+        </label>
+        <label>
+          Topic
+          <select id="newTopicCategory">
+            <option value="">Auto-detect</option>
+            <option>AI</option><option>Developer</option><option>Startups</option>
+            <option>Cloud</option><option>Cybersecurity</option><option>Hardware</option>
+          </select>
+        </label>
+        <button class="primary-btn" type="submit">Create Topic</button>
       </form>
     </div>
   </div>
@@ -306,6 +342,7 @@
         <button class="production-tab" data-tab="assets">Assets</button>
         <button class="production-tab" data-tab="mix">Mix</button>
         <button class="production-tab" data-tab="render">Render</button>
+        <button class="production-tab" data-tab="publish">Publish</button>
       </div>
 
       <div id="productionPanelTimeline" class="production-panel">
@@ -410,6 +447,47 @@
         </div>
         <div id="renderPreview" class="render-preview hidden"></div>
         <div id="renderJobs" class="render-jobs"></div>
+      </div>
+
+      <div id="productionPanelPublish" class="production-panel hidden">
+        <p class="meta" style="margin:0 0 12px">
+          Titles, description (with chapters that match the render), tags and short-form captions.
+          Edit anything, then copy it into YouTube Studio. Publishing stays manual.
+        </p>
+        <div class="modal-actions" style="justify-content:flex-start;margin-bottom:14px">
+          <button id="generatePublishKitBtn" class="primary-btn">Generate Publish Kit</button>
+        </div>
+        <div id="publishKitEmpty" class="empty">No publish kit yet. Generate the script first, then build the kit.</div>
+        <div id="publishKitBody" class="publish-kit hidden">
+          <div id="publishKitAiNote" class="notice-box hidden"></div>
+          <label>Title options
+            <div id="publishTitleChoices" class="title-choices"></div>
+          </label>
+          <label>Title <button type="button" class="link-btn" data-copy="publishTitle">Copy</button>
+            <input id="publishTitle" maxlength="100">
+          </label>
+          <label>Description <button type="button" class="link-btn" data-copy="publishDescription">Copy</button>
+            <textarea id="publishDescription" rows="10"></textarea>
+          </label>
+          <label>Tags (comma separated) <button type="button" class="link-btn" data-copy="publishTags">Copy</button>
+            <input id="publishTags">
+          </label>
+          <label>Hashtags <button type="button" class="link-btn" data-copy="publishHashtags">Copy</button>
+            <input id="publishHashtags">
+          </label>
+          <label>Shorts title <button type="button" class="link-btn" data-copy="publishShortsTitle">Copy</button>
+            <input id="publishShortsTitle" maxlength="80">
+          </label>
+          <label>TikTok caption <button type="button" class="link-btn" data-copy="publishTiktok">Copy</button>
+            <input id="publishTiktok" maxlength="220">
+          </label>
+          <label>Pinned comment <button type="button" class="link-btn" data-copy="publishPinned">Copy</button>
+            <input id="publishPinned" maxlength="300">
+          </label>
+          <div class="modal-actions">
+            <button id="savePublishKitBtn" class="secondary-btn">Save Edits</button>
+          </div>
+        </div>
       </div>
     </div>
   </div>

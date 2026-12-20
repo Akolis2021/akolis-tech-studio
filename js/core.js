@@ -65,7 +65,7 @@ export function showToast(message) {
   toast.textContent = message;
   toast.classList.add("show");
   clearTimeout(_toastTimer);
-  _toastTimer = setTimeout(() => toast.classList.remove("show"), 2600);
+  _toastTimer = setTimeout(() => toast.classList.remove("show"), Math.min(9000, 2600 + message.length * 35));
 }
 
 export function openModal(id) {

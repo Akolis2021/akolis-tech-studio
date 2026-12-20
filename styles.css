@@ -437,3 +437,12 @@ label { display: grid; gap: 7px; color: #d2d9e2; font-size: .9rem; }
 }
 .render-preview { margin-top: 16px; }
 .render-preview video { width: 100%; max-height: 420px; border-radius: 12px; border: 1px solid var(--border); background: #000; }
+
+/* Publish kit */
+.publish-kit { display: grid; gap: 14px; }
+.publish-kit label { display: grid; gap: 7px; }
+.publish-kit textarea { min-height: 180px; line-height: 1.5; }
+.title-choices { display: flex; flex-wrap: wrap; gap: 8px; }
+.title-choice { padding: 7px 11px; border: 1px solid var(--border); border-radius: 999px; background: var(--panel-3); color: inherit; cursor: pointer; font-size: .85rem; }
+.title-choice:hover, .title-choice.active { border-color: var(--accent); }
+.link-btn { margin-left: 8px; padding: 0; border: 0; background: none; color: var(--accent); cursor: pointer; font-size: .8rem; }

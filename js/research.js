@@ -140,7 +140,8 @@ export async function generateResearch() {
     activeResearchStory = updated;
     cacheStory(updated);
     populateResearchStudio(updated);
-    showToast(updated.research?.aiGenerated ? "Research draft generated." : "Research draft prepared.");
+    if (updated.llmWarning) showToast(`AI unavailable, used the built-in template. ${updated.llmWarning}`);
+    else showToast(updated.research?.aiGenerated ? "AI research draft ready. Check every claim against a primary source." : "Research draft prepared.");
   } catch (error) {
     showToast(`Research generation failed: ${error.message}`);
   } finally { btn.disabled = false; btn.textContent = orig; }
@@ -217,7 +218,7 @@ export async function generateAngles() {
     activeResearchStory = updated;
     cacheStory(updated);
     _renderAngles(updated);
-    showToast("Editorial angles ready.");
+    showToast(updated.llmWarning ? `AI unavailable, used the built-in template. ${updated.llmWarning}` : "Editorial angles ready.");
   } catch (error) { showToast(error.message); }
   finally { btn.disabled = false; btn.textContent = orig; }
 }

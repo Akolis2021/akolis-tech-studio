@@ -43,14 +43,16 @@ Voiceover needs no setup at all — it runs on Microsoft Edge's TTS service
 
 1. Copy `.env.example` to `.env`.
 2. Fill in `PEXELS_API_KEY` (free, no card required — https://www.pexels.com/api/).
-3. Start the server with `node --env-file=.env server.js` instead of
-   `npm start` so the key is loaded.
+3. Start the server with `npm start`. It loads `.env` automatically
+   (needs Node 20.18+ or 22.9+).
+4. Optional: add `GEMINI_API_KEY` for AI research, scripts and the Publish
+   Kit. Without it the built-in templates are used.
 
 Without `PEXELS_API_KEY` set, Autopilot still runs — it'll write the script,
 generate voiceover, and attempt the render, but scenes with no footage of
 their own will show up as warnings on the job instead of silently failing.
 
-Note on voiceover: it goes through the `@travisvn/edge-tts` package, which
+Note on voiceover: it goes through the `node-edge-tts` package, which
 talks to an unofficial, unpublished Microsoft endpoint (the same one behind
 Edge's built-in "Read Aloud"). It's free and has been reliable in practice,
 but — unlike a published API — Microsoft could change that endpoint without

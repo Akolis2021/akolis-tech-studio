@@ -82,6 +82,7 @@ function populateProductionStudio(story) {
     srtLink.href = `${API_BASE}/api/stories/${encodeURIComponent(story.id)}/captions.srt`;
     srtLink.download = `${story.id}-captions.srt`;
   }
+  _populatePublishKit(story);
   switchProductionTab("timeline");
   refreshRenderJobs();
   refreshAutopilotStatus();
@@ -93,7 +94,7 @@ export function switchProductionTab(name) {
   document.querySelectorAll(".production-tab").forEach(tab =>
     tab.classList.toggle("active", tab.dataset.tab === name)
   );
-  ["timeline", "assets", "mix", "render"].forEach(tab => {
+  ["timeline", "assets", "mix", "render", "publish"].forEach(tab => {
     const panel = document.querySelector(`#productionPanel${tab[0].toUpperCase()}${tab.slice(1)}`);
     if (panel) panel.classList.toggle("hidden", tab !== name);
   });
@@ -325,6 +326,7 @@ function _renderRenderJobsList(jobs) {
           ? `<div class="job-actions">
                <a class="job-link" href="${escapeHtml(job.outputUrl)}" target="_blank" rel="noopener">Open video</a>
                <a class="job-link" href="${escapeHtml(job.outputUrl)}" download>Download MP4</a>
+               <a class="job-link" href="${API_BASE}/api/stories/${encodeURIComponent(job.storyId)}/captions.srt?format=${encodeURIComponent(job.format || "long-form")}" download>Download .srt</a>
              </div>`
           : ""}
       </div>
@@ -698,4 +700,88 @@ export function downloadManifest() {
   const manifest = document.querySelector("#renderManifest").dataset.manifest || "{}";
   const id       = activeProductionStory?.id || "project";
   downloadTextFile(`${id}-render-manifest.json`, manifest);
+}
+
+// ---------- Publish kit ----------
+
+function _populatePublishKit(story) {
+  const kit = story.publishKit;
+  document.querySelector("#publishKitEmpty").classList.toggle("hidden", Boolean(kit));
+  document.querySelector("#publishKitBody").classList.toggle("hidden", !kit);
+  if (!kit) return;
+
+  const note = document.querySelector("#publishKitAiNote");
+  note.classList.remove("hidden");
+  note.textContent = kit.aiGenerated
+    ? "Written by AI from your script. Read it before you publish."
+    : "Built from templates (no AI). Edit the wording before you publish.";
+
+  const titles = kit.titles?.length ? kit.titles : [story.title];
+  const current = kit.selectedTitle || titles[0];
+  document.querySelector("#publishTitleChoices").innerHTML = titles.map(t =>
+    `<button type="button" class="title-choice ${t === current ? "active" : ""}" data-title="${escapeHtml(t)}">${escapeHtml(t)}</button>`
+  ).join("");
+  document.querySelector("#publishTitle").value        = current;
+  document.querySelector("#publishDescription").value  = kit.description || "";
+  document.querySelector("#publishTags").value         = (kit.tags || []).join(", ");
+  document.querySelector("#publishHashtags").value     = (kit.hashtags || []).join(" ");
+  document.querySelector("#publishShortsTitle").value  = kit.shortsTitle || "";
+  document.querySelector("#publishTiktok").value       = kit.tiktokCaption || "";
+  document.querySelector("#publishPinned").value       = kit.pinnedComment || "";
+}
+
+export async function generatePublishKit() {
+  if (!activeProductionStory) return;
+  const btn = document.querySelector("#generatePublishKitBtn");
+  const orig = btn.textContent;
+  btn.disabled = true; btn.textContent = "Building…";
+  try {
+    const updated = await api(`/api/stories/${encodeURIComponent(activeProductionStory.id)}/publish-kit`, {
+      method: "POST", body: JSON.stringify({})
+    });
+    activeProductionStory = updated;
+    cacheStory(updated);
+    _populatePublishKit(updated);
+    showToast(updated.llmWarning
+      ? `AI unavailable, used the built-in template. ${updated.llmWarning}`
+      : "Publish kit ready.");
+  } catch (error) {
+    showToast(`Publish kit failed: ${error.message}`);
+  } finally { btn.disabled = false; btn.textContent = orig; }
+}
+
+export async function savePublishKit() {
+  if (!activeProductionStory) return;
+  const value = id => document.querySelector(`#${id}`).value.trim();
+  const publishKit = {
+    selectedTitle: value("publishTitle"),
+    description:   document.querySelector("#publishDescription").value.trim(),
+    tags:          value("publishTags").split(",").map(t => t.trim()).filter(Boolean),
+    hashtags:      value("publishHashtags").split(/\s+/).filter(Boolean),
+    shortsTitle:   value("publishShortsTitle"),
+    tiktokCaption: value("publishTiktok"),
+    pinnedComment: value("publishPinned")
+  };
+  try {
+    const updated = await api(`/api/stories/${encodeURIComponent(activeProductionStory.id)}`, {
+      method: "PATCH", body: JSON.stringify({ publishKit })
+    });
+    activeProductionStory = updated;
+    cacheStory(updated);
+    showToast("Publish kit saved.");
+  } catch (error) { showToast(error.message); }
+}
+
+export function pickPublishTitle(title) {
+  document.querySelector("#publishTitle").value = title;
+  document.querySelectorAll(".title-choice").forEach(b => b.classList.toggle("active", b.dataset.title === title));
+}
+
+export async function copyFieldValue(id) {
+  const el = document.querySelector(`#${id}`);
+  if (!el) return;
+  try {
+    await navigator.clipboard.writeText(el.value);
+    showToast("Copied.");
+  } catch { showToast("Could not copy automatically. Select the text and copy it."); }
 }

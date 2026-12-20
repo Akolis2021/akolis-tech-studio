@@ -191,7 +191,9 @@ export async function generateScriptPackage() {
     cacheStory(activeScriptStory);
     populateScriptStudio(activeScriptStory);
     switchScriptTab("script");
-    showToast("Script package prepared.");
+    showToast(activeScriptStory.llmWarning
+      ? `AI unavailable, used the built-in template. ${activeScriptStory.llmWarning}`
+      : activeScriptStory.script?.aiGenerated ? "AI script ready. Read it before you render." : "Script package prepared.");
   } catch (error) { showToast(`Script generation failed: ${error.message}`); }
   finally { btn.disabled = false; btn.textContent = orig; }
 }
@@ -229,7 +231,7 @@ export async function regenerateScenes() {
     _renderScenes(activeScriptStory);
     _renderAssets(activeScriptStory);
     _renderFlowPrompts(activeScriptStory);
-    showToast("Scene plan refreshed.");
+    showToast(activeScriptStory.llmWarning ? `AI unavailable, used the built-in template. ${activeScriptStory.llmWarning}` : "Scene plan refreshed.");
   } catch (error) { showToast(error.message); }
 }
 

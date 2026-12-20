@@ -1,5 +1,24 @@
 # Changelog
 
+## 2026-12-20 (later) - Review fixes + Phase 2 (AI, New Topic, Publish Kit)
+
+### Security
+- **Private files were downloadable.** The static file handler served anything under the repo root, so `http://localhost:3000/backend/.env`, `/backend/data/store.json` and `/backend/server.js` all returned 200 (confirmed by running it). Only `index.html`, `styles.css` and `js/*.js` are served now, path checks use `path.relative`, and the server binds to `127.0.0.1` by default (set `HOST=0.0.0.0` to expose it).
+
+### Fixed
+- **Lost updates.** Phase 1 added `mutateStore()` but most API handlers still did read, wait, `writeStore(whole snapshot)`. `refreshFeeds()` (up to about 75 seconds of network) and file upload could overwrite Autopilot/render job progress and edits made in the meantime. Feed refresh now fetches outside the lock and merges inside it; story PATCH and upload also go through `mutateStore()`. Short read-write handlers (sources, claims, projects) still use the old pattern; the window is milliseconds.
+- **Captions did not match the video.** `.srt` offsets counted scenes the render skips (no footage) and ignored crossfade overlap. A new `planTimeline()` mirrors the renderer and drives both the `.srt` and the chapters. Each render job now has its own `.srt` link for its format.
+- **Missing story returned 500.** Now 404; invalid JSON returns 400 (`HttpError`).
+- **"Re-fetch Clip" returned the same clip.** Pexels results skip clips already used in the video and the one being replaced.
+- **Cancel only worked between voiceover/visual steps.** It is now also checked between render scenes.
+- Removed dead `/media/` routes inside `handleApi()` and the unused `escapeDrawtext()`.
+
+### Added
+- **Gemini (optional, `GEMINI_API_KEY`).** AI research brief and angles, AI script and scenes (with `visualQuery` per scene for stock search), and the publish kit. Every AI step falls back to the old templates and reports why (`llmWarning`), so the app never blocks on the provider. Prompts forbid facts that are not in the story text, sources or claims. Default model is `gemini-3.8-flash`; override with `GEMINI_MODEL`.
+- **+ New Topic.** `POST /api/stories` creates a story without RSS, with an angle pre-approved so Autopilot can run immediately. Notes you paste are the only facts the AI script may use.
+- **Publish tab.** `POST /api/stories/:id/publish-kit` builds titles, description with YouTube chapters (computed from the real render timeline), tags, hashtags, Shorts title, TikTok caption and pinned comment. Editable and saved on the story.
+- `/api/health` now reports AI and Pexels configuration (never the keys).
+
 ## 2026-12-20 — Phase 1 pipeline fixes (unblock real YouTube renders)
 
 ### Fixed

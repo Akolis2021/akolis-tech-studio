@@ -25,7 +25,8 @@ import {
   toggleCaptionsEnabled, regenerateCaptions,
   toggleIncludeInShort, addOverlay, removeOverlay,
   saveMusicSettings, saveMixSettings, runAutopilot, cancelAutopilot,
-  autoSceneVoiceover, autoSceneVisual
+  autoSceneVoiceover, autoSceneVisual,
+  generatePublishKit, savePublishKit, pickPublishTitle, copyFieldValue
 } from "./production.js";
 
 // ─── Initialization ───────────────────────────────────────────────────────────
@@ -138,11 +139,41 @@ async function createProject(data) {
   showToast("Project created.");
 }
 
+// ─── New Topic (start a video without an RSS item) ───────────────────────────
+
+async function createTopic(data) {
+  try {
+    const story = await api("/api/stories", { method: "POST", body: JSON.stringify(data) });
+    saveData(STORAGE_KEYS.stories, [story, ...getData(STORAGE_KEYS.stories)]);
+    renderAll();
+    showToast("Topic created. Open Script to write it, or Production to run Autopilot.");
+    return story;
+  } catch (error) {
+    showToast(`Could not create topic: ${error.message}`);
+    return null;
+  }
+}
+
 // ─── Event binding ────────────────────────────────────────────────────────────
 
 // Topbar
 document.querySelector("#refreshFeedsBtn").addEventListener("click", refreshFeeds);
 document.querySelector("#addSourceBtn").addEventListener("click",   () => openModal("sourceModal"));
+document.querySelector("#newTopicBtn").addEventListener("click",    () => openModal("newTopicModal"));
+document.querySelector("#newTopicForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const story = await createTopic({
+    title:   document.querySelector("#newTopicTitle").value.trim(),
+    summary: document.querySelector("#newTopicNotes").value.trim(),
+    angle:   document.querySelector("#newTopicAngle").value.trim(),
+    url:     document.querySelector("#newTopicUrl").value.trim(),
+    topic:   document.querySelector("#newTopicCategory").value
+  });
+  if (!story) return;
+  e.target.reset();
+  closeModal("newTopicModal");
+  await openScriptStudio(story.id);
+});
 
 // Modal close — [data-close] attribute on any close button
 document.querySelectorAll("[data-close]").forEach(btn =>
@@ -282,6 +313,14 @@ document.querySelector("#cancelAutopilotBtn").addEventListener("click",  cancelA
 document.querySelector("#downloadManifestBtn").addEventListener("click", downloadManifest);
 document.querySelector("#saveMusicSettingsBtn").addEventListener("click", saveMusicSettings);
 document.querySelector("#saveMixSettingsBtn").addEventListener("click",   saveMixSettings);
+document.querySelector("#generatePublishKitBtn").addEventListener("click", generatePublishKit);
+document.querySelector("#savePublishKitBtn").addEventListener("click",     savePublishKit);
+document.querySelector("#productionPanelPublish").addEventListener("click", e => {
+  const choice = e.target.closest(".title-choice");
+  const copy   = e.target.closest("[data-copy]");
+  if (choice) pickPublishTitle(choice.dataset.title);
+  if (copy)   copyFieldValue(copy.dataset.copy);
+});
 
 // General b-roll upload (Assets tab)
 document.querySelector("#chooseAssetBtn").addEventListener("click", () =>

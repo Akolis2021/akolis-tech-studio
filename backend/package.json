@@ -11,5 +11,8 @@
     "busboy": "^1.6.0",
     "node-edge-tts": "^1.2.12",
     "rss-parser": "^3.13.0"
+  },
+  "engines": {
+    "node": ">=20.18.0"
   }
 }
