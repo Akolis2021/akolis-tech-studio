@@ -77,6 +77,11 @@ function populateProductionStudio(story) {
   _renderProductionAssets(story);
   _populateMixTab(story);
   _renderRenderManifest(story);
+  const srtLink = document.querySelector("#downloadSrtLink");
+  if (srtLink) {
+    srtLink.href = `${API_BASE}/api/stories/${encodeURIComponent(story.id)}/captions.srt`;
+    srtLink.download = `${story.id}-captions.srt`;
+  }
   switchProductionTab("timeline");
   refreshRenderJobs();
   refreshAutopilotStatus();
@@ -145,18 +150,30 @@ function _renderProductionScenes(story) {
             <div class="scene-media-row">
               <div class="scene-media-item">
                 <span class="asset-badge">Footage</span>
-                <span>${footageAsset ? escapeHtml(footageAsset.fileName) : "Not attached"}</span>
+                <span>${footageAsset ? `<a class="job-link" href="${escapeHtml(footageAsset.url)}" target="_blank" rel="noopener">${escapeHtml(footageAsset.fileName)}</a>` : "Not attached"}</span>
                 <button class="secondary-btn attach-footage-btn" data-scene="${escapeHtml(scene.id)}">
                   ${footageAsset ? "Replace" : "Attach"} Footage
+                </button>
+              </div>
+              <div class="scene-query-row">
+                <input class="scene-query-input" type="text" value="${escapeHtml(scene.visualQuery || "")}" placeholder="Stock search keywords (e.g. developer coding laptop)">
+                <button class="secondary-btn auto-visual-btn" data-scene="${escapeHtml(scene.id)}">
+                  ${footageAsset ? "Re-fetch Clip" : "Fetch Stock Clip"}
                 </button>
               </div>
               <div class="scene-media-item">
                 <span class="asset-badge">Voiceover</span>
                 <span>${voiceoverAsset ? escapeHtml(voiceoverAsset.fileName) : "Not attached"}</span>
+                <button class="secondary-btn auto-voiceover-btn" data-scene="${escapeHtml(scene.id)}" ${scene.voiceover ? "" : "disabled"}>
+                  ${voiceoverAsset ? "Regen VO" : "Auto VO"}
+                </button>
                 <button class="secondary-btn attach-voiceover-btn" data-scene="${escapeHtml(scene.id)}">
-                  ${voiceoverAsset ? "Replace" : "Attach"} Voiceover
+                  ${voiceoverAsset ? "Replace" : "Attach"} Audio
                 </button>
               </div>
+              ${voiceoverAsset?.url
+                ? `<audio class="mini-audio" controls preload="metadata" src="${escapeHtml(voiceoverAsset.url)}"></audio>`
+                : ""}
             </div>
 
             <div class="meta" style="margin-top:14px">CAPTIONS</div>
@@ -305,39 +322,57 @@ function _renderRenderJobsList(jobs) {
           ? `<div class="meta" style="color:var(--danger);margin-top:5px">${escapeHtml(job.error)}</div>`
           : ""}
         ${job.outputUrl
-          ? `<a class="job-link" href="${escapeHtml(job.outputUrl)}" target="_blank" rel="noopener">Open rendered video</a>`
+          ? `<div class="job-actions">
+               <a class="job-link" href="${escapeHtml(job.outputUrl)}" target="_blank" rel="noopener">Open video</a>
+               <a class="job-link" href="${escapeHtml(job.outputUrl)}" download>Download MP4</a>
+             </div>`
           : ""}
       </div>
       <div class="meta">${job.progress ?? 0}%</div>
     </article>`).join("");
 
-  // Show a preview player for the most recently completed render.
+  // Show a preview player for the most recently completed render — only rebuild
+  // the <video> element when the output URL actually changes so 3s polling never interrupts playback.
   const preview  = document.querySelector("#renderPreview");
   const finished = jobs.find(j => j.status === "done" && j.outputUrl);
   if (finished) {
     preview.classList.remove("hidden");
-    preview.innerHTML = `
-      <div class="meta" style="margin-bottom:8px">Preview — ${escapeHtml(finished.presetLabel || finished.format)}</div>
-      <video controls preload="metadata" src="${escapeHtml(finished.outputUrl)}"></video>`;
+    if (preview.dataset.outputUrl !== finished.outputUrl) {
+      preview.dataset.outputUrl = finished.outputUrl;
+      preview.innerHTML = `
+        <div class="meta" style="margin-bottom:8px">Preview — ${escapeHtml(finished.presetLabel || finished.format)}</div>
+        <video controls preload="metadata" src="${escapeHtml(finished.outputUrl)}"></video>`;
+    }
   } else {
+    delete preview.dataset.outputUrl;
     preview.classList.add("hidden");
     preview.innerHTML = "";
   }
 }
 
 function _renderAutopilotStatus(job) {
-  const box = document.querySelector("#autopilotStatus");
-  const btn = document.querySelector("#runAutopilotBtn");
-  if (!job) { box.classList.add("hidden"); box.innerHTML = ""; return; }
+  const box       = document.querySelector("#autopilotStatus");
+  const btn       = document.querySelector("#runAutopilotBtn");
+  const cancelBtn = document.querySelector("#cancelAutopilotBtn");
+  if (!job) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    btn.disabled = false;
+    btn.textContent = "✨ Run Autopilot";
+    if (cancelBtn) cancelBtn.classList.add("hidden");
+    return;
+  }
 
   box.classList.remove("hidden");
   const running = job.status === "running" || job.status === "queued";
   btn.disabled = running;
   btn.textContent = running ? "Autopilot running…" : "✨ Run Autopilot";
+  if (cancelBtn) cancelBtn.classList.toggle("hidden", !running);
 
   const stageLabel = {
     queued: "Queued…", "checking angle": "Checking editorial angle…",
-    "writing script": "Writing script…", rendering: "Rendering final video…", complete: "Done."
+    "writing script": "Writing script…", rendering: "Rendering final video…",
+    complete: "Done.", cancelled: "Cancelled.", interrupted: "Interrupted.", failed: "Failed."
   }[job.stage] || `Working — ${job.stage || "starting"}…`;
 
   box.innerHTML = `
@@ -346,7 +381,7 @@ function _renderAutopilotStatus(job) {
     ${(job.warnings || []).length
       ? `<div style="color:var(--warning,#b58900);margin-top:6px">${job.warnings.map(escapeHtml).join(" · ")}</div>`
       : ""}
-    ${job.status === "done" ? `<div class="meta" style="margin-top:6px">Check the Render tab to preview and, when you're happy with it, publish.</div>` : ""}`;
+    ${job.status === "done" ? `<div class="meta" style="margin-top:6px">Check the Render tab to preview, download the MP4/.srt, and publish.</div>` : ""}`;
 }
 
 // ---------- Render jobs ----------
@@ -392,13 +427,23 @@ export function startRenderPoller() {
 
 // ---------- Autopilot ----------
 
+let lastAutopilotStatus = null;
+
 export async function refreshAutopilotStatus() {
   if (!activeProductionStory) return;
   try {
     const jobs = await api(`/api/stories/${encodeURIComponent(activeProductionStory.id)}/autopilot`);
-    _renderAutopilotStatus(jobs[0] || null);
-    // A finished autopilot run produces a new render job — refresh that list too.
-    if (jobs[0]?.status === "done" || jobs[0]?.status === "error") await refreshRenderJobs();
+    const latest = jobs[0] || null;
+    const prev = lastAutopilotStatus;
+    lastAutopilotStatus = latest?.status || null;
+    _renderAutopilotStatus(latest);
+    // Refresh story assets and render list once when an active autopilot run transitions to finished.
+    if (prev && (prev === "running" || prev === "queued") && (latest?.status === "done" || latest?.status === "error")) {
+      const fresh = await api(`/api/stories/${encodeURIComponent(activeProductionStory.id)}`);
+      activeProductionStory = fresh;
+      cacheStory(fresh);
+      populateProductionStudio(fresh);
+    }
   } catch (error) {
     console.warn("Autopilot poll failed:", error.message);
   }
@@ -406,14 +451,73 @@ export async function refreshAutopilotStatus() {
 
 export async function runAutopilot() {
   if (!activeProductionStory) return;
+  const format = document.querySelector("#autopilotFormatSelect")?.value || "long-form";
   try {
     await api(`/api/stories/${encodeURIComponent(activeProductionStory.id)}/autopilot`, {
-      method: "POST", body: JSON.stringify({})
+      method: "POST", body: JSON.stringify({ format })
     });
+    lastAutopilotStatus = "running";
     showToast("Autopilot started.");
     await refreshAutopilotStatus();
   } catch (error) {
     showToast(`Autopilot failed to start: ${error.message}`);
+  }
+}
+
+export async function cancelAutopilot() {
+  if (!activeProductionStory) return;
+  try {
+    await api(`/api/stories/${encodeURIComponent(activeProductionStory.id)}/autopilot/cancel`, {
+      method: "POST", body: JSON.stringify({})
+    });
+    showToast("Cancelling Autopilot…");
+    await refreshAutopilotStatus();
+  } catch (error) {
+    showToast(`Cancel failed: ${error.message}`);
+  }
+}
+
+// ---------- Per-scene auto voiceover / stock footage ----------
+
+export async function autoSceneVoiceover(sceneId, btn) {
+  if (!activeProductionStory) return;
+  const orig = btn?.textContent;
+  if (btn) { btn.disabled = true; btn.textContent = "Generating…"; }
+  try {
+    const updated = await api(
+      `/api/stories/${encodeURIComponent(activeProductionStory.id)}/script/scenes/${encodeURIComponent(sceneId)}/voiceover/auto`,
+      { method: "POST", body: JSON.stringify({}) }
+    );
+    activeProductionStory = updated;
+    cacheStory(updated);
+    populateProductionStudio(updated);
+    showToast("Voiceover generated with synced captions.");
+  } catch (error) {
+    showToast(`Voiceover failed: ${error.message}`);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
+}
+
+export async function autoSceneVisual(sceneId, query, btn) {
+  if (!activeProductionStory) return;
+  const format = document.querySelector("#autopilotFormatSelect")?.value || "long-form";
+  const orientation = format === "short" ? "portrait" : format === "square" ? "square" : "landscape";
+  const orig = btn?.textContent;
+  if (btn) { btn.disabled = true; btn.textContent = "Fetching…"; }
+  try {
+    const updated = await api(
+      `/api/stories/${encodeURIComponent(activeProductionStory.id)}/script/scenes/${encodeURIComponent(sceneId)}/visual/auto`,
+      { method: "POST", body: JSON.stringify({ query, orientation }) }
+    );
+    activeProductionStory = updated;
+    cacheStory(updated);
+    populateProductionStudio(updated);
+    showToast("Stock clip attached.");
+  } catch (error) {
+    showToast(`Stock fetch failed: ${error.message}`);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
   }
 }
 

@@ -1,5 +1,32 @@
 # Changelog
 
+## 2026-12-20 — Phase 1 pipeline fixes (unblock real YouTube renders)
+
+### Fixed
+
+- **Edge TTS 403 hang:** Replaced `@travisvn/edge-tts@1.0.2` (which hit `403 Forbidden` with an outdated `Sec-MS-GEC-Version` and deadlocked forever awaiting `websocket.on("open")`) with `node-edge-tts@1.2.12` (patched token handling + handshake timeout).
+- **Orphaned/stuck job recovery:** `ensureStore()` now marks any leftover `queued`/`running`/`processing` jobs from a prior crash/restart as `"error"`, and `GET /api/stories/:id/autopilot` auto-heals jobs not tracked in memory so **Run Autopilot** never stays permanently disabled.
+- **`.env` loading in `npm start`:** Updated `backend/package.json` `start`/`dev` scripts to pass `--env-file-if-exists=.env`.
+- **Media serving route bug:** Moved `/media/uploads/` and `/media/renders/` handling into `serveFile()` (previously trapped inside `handleApi()`, which only matched `/api/` URLs) and added HTTP `Range` (`206 Partial Content` / `Accept-Ranges: bytes`) streaming plus accurate MIME types so `<video>`/`<audio>` playback and seeking work properly.
+- **Pexels stock search queries & orientation:** Added `buildStockQuery()` so Autopilot stops searching for generic template headers like `"WHAT JUST CHANGED?"` / `"THE CATCH"`, stores an editable `scene.visualQuery`, adds request timeouts, and matches orientation (`landscape`/`portrait`/`square`) to the render preset.
+- **Render engine fixes (`_runRender`):** Honored `story.production.cropMode` from the Mix tab, stopped `amix` from halving narration volume (`normalize=0`), clamped crossfade duration to avoid short-clip failures, and wrapped `drawtext` captions/overlays via `textfile=` scaled to frame dimensions so text wraps cleanly and avoids Windows filter escaping issues. Temp job folders now clean up in `finally`.
+- **Serialized store writes (`mutateStore`):** Prevented concurrent API edits and background Autopilot/render steps from overwriting each other's store snapshots.
+- **HTML entity cleanup:** Added `decodeHtmlEntities()` in `normalizeItem()` and ran a one-time cleanup on existing story titles/summaries in `ensureStore()`.
+- **Non-RSS source refresh:** `refreshFeeds()` now skips non-RSS (`manual`, etc.) sources instead of throwing errors.
+- **Project card click lookup:** Matches `project.sourceStoryId` before falling back to title matching.
+- **Stale UI labels & provenance:** Removed leftover V2 subtitle from Source Manager and renamed `"tts-google"` voiceover provenance to `"tts-edge"`.
+- **Video preview flicker:** `production.js` now only replaces the `<video>` preview element when `outputUrl` changes, preventing 3-second polling from interrupting playback.
+
+### Added
+
+- **Speech-synced captions from Edge TTS word boundaries** (`buildCaptionChunksFromWords`) and **`.srt` caption export** (`GET /api/stories/:id/captions.srt`) with a download button on the Render tab.
+- **Autopilot format selector** (defaults to `YouTube 16:9`, with `Shorts / TikTok 9:16` and `Square 1:1`) and **Cancel / Reset** button (`POST /api/stories/:id/autopilot/cancel`).
+- **Per-scene auto controls in Production Studio:** wired the existing `/voiceover/auto` and `/visual/auto` routes to **Auto VO / Regen VO** and **Fetch Stock Clip / Re-fetch Clip** buttons, added editable `visualQuery` inputs, inline `<audio>` preview for scene voiceovers, and a **Download MP4** link on finished renders.
+
+### Verified
+
+Live end-to-end test against a running server: confirmed startup recovery of the stuck August autopilot job, verified `0` remaining HTML entities in titles, generated real Edge TTS voiceover (`12.6s`, 6 synced captions) and real Pexels HD landscape stock clip (`28s`), exported `.srt` (`200 OK`), rendered a real `1920x1080` H.264/AAC MP4 (`4.97 MB`, `12.63s`), and confirmed `206 Partial Content` range streaming on `/media/renders/`.
+
 ## 2026-08-21 — Swap voiceover provider to Edge TTS
 
 ### Changed

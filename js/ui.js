@@ -124,7 +124,7 @@ export function renderProjects() {
 
   list.innerHTML = projects.length
     ? projects.map(project => `
-        <article class="project-card">
+        <article class="project-card" data-id="${escapeHtml(project.id)}">
           <div>
             <div class="story-title">${escapeHtml(project.title)}</div>
             <div class="meta">${escapeHtml(project.length)} · ${escapeHtml(project.status)}</div>

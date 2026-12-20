@@ -24,7 +24,8 @@ import {
   removeProductionAsset, startRenderPoller,
   toggleCaptionsEnabled, regenerateCaptions,
   toggleIncludeInShort, addOverlay, removeOverlay,
-  saveMusicSettings, saveMixSettings, runAutopilot
+  saveMusicSettings, saveMixSettings, runAutopilot, cancelAutopilot,
+  autoSceneVoiceover, autoSceneVisual
 } from "./production.js";
 
 // ─── Initialization ───────────────────────────────────────────────────────────
@@ -185,8 +186,10 @@ document.querySelector("#projectForm").addEventListener("submit", async e => {
 document.querySelector("#projectList").addEventListener("click", async e => {
   const card = e.target.closest(".project-card");
   if (!card) return;
-  const title = card.querySelector(".story-title")?.textContent;
-  const story = getData(STORAGE_KEYS.stories).find(s => s.title === title);
+  const project = getData(STORAGE_KEYS.projects).find(p => p.id === card.dataset.id);
+  const stories = getData(STORAGE_KEYS.stories);
+  const story   = (project?.sourceStoryId && stories.find(s => s.id === project.sourceStoryId))
+    || stories.find(s => s.title === card.querySelector(".story-title")?.textContent);
   if (story) await openProductionStudio(story.id);
 });
 
@@ -275,6 +278,7 @@ document.querySelectorAll(".production-tab").forEach(btn =>
 );
 document.querySelector("#prepareRenderBtn").addEventListener("click",    createRenderJob);
 document.querySelector("#runAutopilotBtn").addEventListener("click",     runAutopilot);
+document.querySelector("#cancelAutopilotBtn").addEventListener("click",  cancelAutopilot);
 document.querySelector("#downloadManifestBtn").addEventListener("click", downloadManifest);
 document.querySelector("#saveMusicSettingsBtn").addEventListener("click", saveMusicSettings);
 document.querySelector("#saveMixSettingsBtn").addEventListener("click",   saveMixSettings);
@@ -338,6 +342,8 @@ document.querySelector("#sceneVoiceoverFileInput").addEventListener("change", as
 document.querySelector("#productionStudioModal").addEventListener("click", async e => {
   const attachFootage   = e.target.closest(".attach-footage-btn");
   const attachVoiceover = e.target.closest(".attach-voiceover-btn");
+  const autoFootageBtn  = e.target.closest(".auto-visual-btn");
+  const autoVoiceBtn    = e.target.closest(".auto-voiceover-btn");
   const regenCaptions   = e.target.closest(".regenerate-captions-btn");
   const addOverlayBtn   = e.target.closest(".add-overlay-btn");
   const removeOverlayBtn = e.target.closest(".remove-overlay-btn");
@@ -358,6 +364,14 @@ document.querySelector("#productionStudioModal").addEventListener("click", async
     const input = document.querySelector("#sceneVoiceoverFileInput");
     input.dataset.sceneId = attachVoiceover.dataset.scene;
     input.click();
+  }
+  if (autoFootageBtn) {
+    const card = autoFootageBtn.closest(".production-scene-card");
+    const query = card?.querySelector(".scene-query-input")?.value.trim() || "";
+    await autoSceneVisual(autoFootageBtn.dataset.scene, query, autoFootageBtn);
+  }
+  if (autoVoiceBtn) {
+    await autoSceneVoiceover(autoVoiceBtn.dataset.scene, autoVoiceBtn);
   }
   if (regenCaptions && !regenCaptions.disabled) await regenerateCaptions(regenCaptions.dataset.scene);
   if (removeAsset) await removeProductionAsset(removeAsset.dataset.id);

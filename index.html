@@ -63,7 +63,7 @@
           <span class="eyebrow">SOURCES</span>
           <h2>Source Manager</h2>
         </div>
-        <div class="meta">Feeds are stored locally in V2. Backend fetching comes next.</div>
+        <div class="meta">Active RSS feeds are fetched by the backend when you click Refresh Feeds.</div>
       </div>
       <div id="sourceList" class="source-list"></div>
     </section>
@@ -313,12 +313,20 @@
           <div>
             <strong>Autopilot</strong>
             <p class="meta" style="margin:4px 0 0">
-              One click: writes the script if it's missing, generates voiceover for any scene without one
-              (Edge TTS), fills in stock footage for any scene without your own clip (Pexels), then renders.
-              Your own uploaded footage/voiceover is never replaced. Publishing stays manual.
+              One click: writes the script if it's missing, generates voiceover with word-synced captions
+              (Edge TTS), fetches matching stock footage (Pexels), then renders. Your own uploaded
+              footage/voiceover is never replaced. Publishing stays manual.
             </p>
           </div>
-          <button id="runAutopilotBtn" class="primary-btn">✨ Run Autopilot</button>
+          <div class="autopilot-actions">
+            <select id="autopilotFormatSelect" aria-label="Autopilot output format">
+              <option value="long-form" selected>YouTube 16:9</option>
+              <option value="short">Shorts / TikTok 9:16</option>
+              <option value="square">Square 1:1</option>
+            </select>
+            <button id="runAutopilotBtn" class="primary-btn">✨ Run Autopilot</button>
+            <button id="cancelAutopilotBtn" class="danger-btn hidden">Cancel</button>
+          </div>
         </div>
         <div id="autopilotStatus" class="notice-box hidden"></div>
         <p class="meta" style="margin:14px 0">
@@ -393,6 +401,7 @@
         </label>
         <pre id="renderManifest" class="render-manifest"></pre>
         <div class="modal-actions">
+          <a id="downloadSrtLink" class="secondary-btn" href="#" download>Download Captions (.srt)</a>
           <button id="downloadManifestBtn" class="secondary-btn">Download Render Manifest</button>
           <button id="prepareRenderBtn" class="primary-btn">Queue Render</button>
         </div>

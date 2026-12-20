@@ -1,6 +1,7 @@
 import http from "node:http";
 import fs from "node:fs/promises";
-import { createWriteStream } from "node:fs";
+import { createReadStream, createWriteStream } from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -8,9 +9,14 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import Parser from "rss-parser";
 import Busboy from "busboy";
-import { EdgeTTS } from "@travisvn/edge-tts";
+
+const require = createRequire(import.meta.url);
+const { EdgeTTS } = require("node-edge-tts");
 
 const execFileAsync = promisify(execFile);
+const activeAutopilotJobs    = new Set();
+const cancelledAutopilotJobs = new Set();
+let storeChain = Promise.resolve();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = path.dirname(__filename);
@@ -50,12 +56,37 @@ async function ensureStore() {
       autopilotJobs: []
     });
   }
-  // Migrate existing stores that pre-date projects / renderJobs / autopilotJobs fields.
+  // Migrate existing stores and recover jobs orphaned by a previous server stop/crash.
   const store = await readStore();
   let dirty = false;
   if (!store.projects)      { store.projects      = []; dirty = true; }
   if (!store.renderJobs)    { store.renderJobs    = []; dirty = true; }
   if (!store.autopilotJobs) { store.autopilotJobs = []; dirty = true; }
+
+  const restartMsg = "Interrupted by server restart — run again.";
+  for (const j of store.renderJobs) {
+    if (j.status === "queued" || j.status === "processing") {
+      j.status = "error";
+      j.error = restartMsg;
+      j.completedAt = new Date().toISOString();
+      dirty = true;
+    }
+  }
+  for (const j of store.autopilotJobs) {
+    if (j.status === "queued" || j.status === "running") {
+      j.status = "error";
+      j.error = restartMsg;
+      j.stage = "interrupted";
+      j.completedAt = new Date().toISOString();
+      dirty = true;
+    }
+  }
+  for (const s of store.stories || []) {
+    const cleanTitle = decodeHtmlEntities(s.title || "");
+    if (cleanTitle !== s.title) { s.title = cleanTitle; dirty = true; }
+    const cleanSummary = decodeHtmlEntities(s.summary || "");
+    if (cleanSummary !== s.summary) { s.summary = cleanSummary; dirty = true; }
+  }
   if (dirty) await writeStore(store);
 }
 
@@ -66,6 +97,18 @@ async function writeStore(store) {
   const tmp = `${DATA_FILE}.tmp`;
   await fs.writeFile(tmp, JSON.stringify(store, null, 2), "utf8");
   await fs.rename(tmp, DATA_FILE);
+}
+// Serializes read-modify-write cycles so background jobs never overwrite concurrent API edits.
+function mutateStore(mutator) {
+  const run = async () => {
+    const store = await readStore();
+    const result = await mutator(store);
+    await writeStore(store);
+    return result;
+  };
+  const next = storeChain.then(run, run);
+  storeChain = next.catch(() => {});
+  return next;
 }
 function json(res, status, payload) {
   res.writeHead(status, {
@@ -109,9 +152,31 @@ function scoreStory({ title = "", summary = "" }) {
   ]) if (pattern.test(t)) score += boost;
   return Math.min(99, score);
 }
+function decodeHtmlEntities(text = "") {
+  const named = {
+    "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&apos;": "'",
+    "&nbsp;": " ", "&rsquo;": "\u2019", "&lsquo;": "\u2018",
+    "&rdquo;": "\u201D", "&ldquo;": "\u201C", "&ndash;": "\u2013",
+    "&mdash;": "\u2014", "&hellip;": "\u2026"
+  };
+  return String(text)
+    .replace(/&#(\d+);/g, (_, n) => {
+      const code = Number(n);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : "";
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => {
+      const code = parseInt(h, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : "";
+    })
+    .replace(/&(amp|lt|gt|quot|apos|nbsp|rsquo|lsquo|rdquo|ldquo|ndash|mdash|hellip);/gi,
+      m => named[m.toLowerCase()] ?? m);
+}
+
 function normalizeItem(item, source) {
-  const title = String(item.title || "Untitled story").trim();
-  const summary = String(item.contentSnippet || item.content || item.summary || "")
+  const title = decodeHtmlEntities(String(item.title || "Untitled story")).trim();
+  const rawSummary = String(item.contentSnippet || item.content || item.summary || "")
+    .replace(/<[^>]*>/g, " ");
+  const summary = decodeHtmlEntities(rawSummary)
     .replace(/\s+/g, " ").trim().slice(0, 1800);
   return {
     id: crypto.randomUUID(),
@@ -146,6 +211,7 @@ async function refreshFeeds() {
   const results = [], errors = [];
 
   for (const source of store.sources.filter(s => s.active)) {
+    if (source.type && source.type !== "rss") continue;
     try {
       const feed = await parser.parseURL(source.url);
       const items = (feed.items || []).slice(0, 30);
@@ -231,10 +297,11 @@ function escapeDrawtext(text = "") {
 // Registers a production asset (footage / voiceover / music) on a story,
 // probing duration for audio/video and wiring up the same scene-timing +
 // caption + music-mix side effects regardless of whether the file came from
-// a manual upload, Google TTS, or a stock-footage fetch. `source` records
-// provenance ("creator" | "tts-google" | "stock-pexels").
+// a manual upload, Edge TTS, or a stock-footage fetch. `source` records
+// provenance ("creator" | "tts-edge" | "stock-pexels").
 async function registerProductionAsset(story, storyId, {
-  filePath, fileName, mimeType, role, sceneId = null, requirementId = null, source = "creator"
+  filePath, fileName, mimeType, role, sceneId = null, requirementId = null,
+  source = "creator", wordTimings = null
 }) {
   const stat = await fs.stat(filePath);
   const mediaType = detectMediaType(mimeType, fileName);
@@ -268,7 +335,9 @@ async function registerProductionAsset(story, storyId, {
     if (scene) {
       scene.voiceoverAssetId = asset.id;
       scene.durationSeconds  = asset.duration || scene.durationSeconds || 0;
-      scene.captions         = buildCaptionChunks(scene.voiceover || "", scene.durationSeconds);
+      scene.captions         = (Array.isArray(wordTimings) && wordTimings.length)
+        ? buildCaptionChunksFromWords(wordTimings)
+        : buildCaptionChunks(scene.voiceover || "", scene.durationSeconds);
       if (scene.captionsEnabled === undefined) scene.captionsEnabled = true;
     }
   }
@@ -284,166 +353,276 @@ async function registerProductionAsset(story, storyId, {
   return asset;
 }
 
-// Synthesizes narration audio for a single scene using Microsoft Edge's
-// online neural TTS service (via the unofficial @travisvn/edge-tts client).
-// No API key or billing account required. This talks to an internal,
-// unofficial Microsoft endpoint rather than a published/supported API —
-// it's free and reliable in practice, but could break without notice if
-// Microsoft changes that endpoint. Voice defaults to EDGE_TTS_VOICE or
-// "en-US-EmmaMultilingualNeural"; see the full voice list via the
-// package's listVoices() helper if you want to pick a different one.
+// Synthesizes narration audio for a single scene using Microsoft Edge's online
+// neural TTS service via `node-edge-tts` (includes Sec-MS-GEC handling and a
+// handshake timeout so rejected requests fail fast instead of hanging).
+// Returns `{ wordTimings }` from the subtitle sidecar when available.
 async function synthesizeVoiceover(text, destPath) {
   const voice = process.env.EDGE_TTS_VOICE || "en-US-EmmaMultilingualNeural";
-  const tts = new EdgeTTS(text, voice);
-  let result;
+  const lang  = voice.split("-").slice(0, 2).join("-") || "en-US";
+  const tts   = new EdgeTTS({
+    voice,
+    lang,
+    outputFormat: "audio-24khz-48kbitrate-mono-mp3",
+    saveSubtitles: true,
+    timeout: 30000
+  });
+
+  const subPath = `${destPath}.json`;
   try {
-    result = await tts.synthesize();
+    await tts.ttsPromise(text, destPath);
   } catch (error) {
-    throw new Error(`Edge TTS request failed: ${error.message}`);
+    await fs.rm(subPath, { force: true }).catch(() => {});
+    await fs.rm(destPath, { force: true }).catch(() => {});
+    throw new Error(`Edge TTS request failed: ${error?.message || String(error)}`);
   }
-  const buffer = Buffer.from(await result.audio.arrayBuffer());
-  if (!buffer.length) throw new Error("Edge TTS returned no audio content.");
-  await fs.writeFile(destPath, buffer);
+
+  const stat = await fs.stat(destPath).catch(() => null);
+  if (!stat || !stat.size) {
+    await fs.rm(subPath, { force: true }).catch(() => {});
+    throw new Error("Edge TTS returned no audio content.");
+  }
+
+  let wordTimings = null;
+  try {
+    const raw = await fs.readFile(subPath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length) wordTimings = parsed;
+  } catch {
+    wordTimings = null;
+  } finally {
+    await fs.rm(subPath, { force: true }).catch(() => {});
+  }
+
+  return { wordTimings };
+}
+
+const GENERIC_ONSCREEN_RE = /^(what just changed\??|what happened|why it matters|for developers|the catch|what should you do\??|scene\s*\d+|the hook|conclusion|limits and caveats)$/i;
+const QUERY_STOP_WORDS = new Set([
+  "the","a","an","and","or","but","in","on","at","to","for","of","with","by","from",
+  "is","are","was","were","be","been","being","it","its","this","that","these","those",
+  "just","now","new","how","why","what","who","when","where","will","can","could","should",
+  "going","getting","about","into","over","after","before","more","most","than","your","you",
+  "our","their","his","her","has","have","had","does","did","do","not","say","says","said"
+]);
+
+function extractTopicKeywords(text = "", maxWords = 4) {
+  const words = decodeHtmlEntities(text)
+    .replace(/[^\w\s-]/g, " ")
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(w => w.length > 2 && !QUERY_STOP_WORDS.has(w));
+  return [...new Set(words)].slice(0, maxWords).join(" ");
+}
+
+function buildStockQuery(scene, story) {
+  const explicit = String(scene?.visualQuery || "").trim();
+  if (explicit) return explicit;
+
+  const onscreen = String(scene?.onscreen || "").trim();
+  if (onscreen && !GENERIC_ONSCREEN_RE.test(onscreen)) {
+    const kw = extractTopicKeywords(onscreen, 4);
+    if (kw) return kw;
+  }
+
+  const baseTopic = extractTopicKeywords(story?.title || "", 3);
+  const typeHints = {
+    cinematic:  "technology abstract",
+    explainer:  "software computer screen",
+    analysis:   "data analytics technology",
+    demo:       "software developer coding",
+    conclusion: "developer workspace modern"
+  };
+  const fallbackHint = typeHints[scene?.type] || `${(story?.topic || "technology").toLowerCase()} modern`;
+  return [baseTopic, fallbackHint].filter(Boolean).join(" ").trim() || "modern technology";
+}
+
+function orientationForPreset(presetKey) {
+  if (presetKey === "short")  return "portrait";
+  if (presetKey === "square") return "square";
+  return "landscape";
 }
 
 // Fetches a stock b-roll clip matching a text query via the Pexels Videos
-// API. Requires PEXELS_API_KEY. Picks the largest MP4 file up to 1920px
-// wide (falls back to the largest available if no "hd" entry exists).
-async function fetchStockFootage(query, destPath) {
+// API. Requires PEXELS_API_KEY. Picks the largest MP4 matching the target
+// orientation up to 1920px wide/tall.
+async function fetchStockFootage(query, destPath, { orientation = "landscape" } = {}) {
   const apiKey = process.env.PEXELS_API_KEY;
   if (!apiKey) throw new Error("PEXELS_API_KEY is not configured on the server.");
 
-  const searchUrl = `https://api.pexels.com/videos/search?query=${encodeURIComponent(query)}&per_page=5&orientation=landscape`;
-  const searchRes = await fetch(searchUrl, { headers: { Authorization: apiKey } });
+  const safeOrientation = ["landscape", "portrait", "square"].includes(orientation) ? orientation : "landscape";
+  const searchUrl = `https://api.pexels.com/videos/search?query=${encodeURIComponent(query)}&per_page=8&orientation=${safeOrientation}`;
+  const searchRes = await fetch(searchUrl, {
+    headers: { Authorization: apiKey },
+    signal: AbortSignal.timeout(25000)
+  });
   if (!searchRes.ok) throw new Error(`Pexels search failed (${searchRes.status}).`);
-  const data  = await searchRes.json();
-  const video = (data.videos || [])[0];
+  const data = await searchRes.json();
+  let videos = data.videos || [];
+
+  // Fallback to a broader query if the specific phrase returned no clips.
+  if (!videos.length && query.includes(" ")) {
+    const broad = query.split(/\s+/).slice(-2).join(" ");
+    const fallbackUrl = `https://api.pexels.com/videos/search?query=${encodeURIComponent(broad)}&per_page=5&orientation=${safeOrientation}`;
+    const fbRes = await fetch(fallbackUrl, {
+      headers: { Authorization: apiKey },
+      signal: AbortSignal.timeout(25000)
+    });
+    if (fbRes.ok) videos = (await fbRes.json()).videos || [];
+  }
+
+  const video = videos[0];
   if (!video) throw new Error(`No stock footage found for "${query}".`);
 
   const files = (video.video_files || []).filter(f => f.file_type === "video/mp4");
-  const pick  = files.find(f => f.quality === "hd" && f.width <= 1920)
-    || files.sort((a, b) => (b.width || 0) - (a.width || 0))[0];
+  const maxDim = 1920;
+  const pick = files.find(f => f.quality === "hd" && Math.max(f.width || 0, f.height || 0) <= maxDim)
+    || [...files].sort((a, b) => (b.width || 0) - (a.width || 0))[0];
   if (!pick) throw new Error(`No downloadable file found for "${query}".`);
 
-  const fileRes = await fetch(pick.link);
+  const fileRes = await fetch(pick.link, { signal: AbortSignal.timeout(60000) });
   if (!fileRes.ok) throw new Error(`Failed to download stock footage (${fileRes.status}).`);
   await fs.writeFile(destPath, Buffer.from(await fileRes.arrayBuffer()));
+  return { query, videoId: video.id };
 }
 
 // Runs the full hands-off pipeline for one story: verifies an approved
-// angle exists (this is the one input we deliberately don't automate —
-// see logs/2026-08-20), generates the script/scenes if missing, fills in
-// any scene missing a voiceover via Google TTS and any scene missing
-// footage via Pexels stock search, then queues a long-form render. Publish
-// stays a separate, manual step.
-async function runAutopilot(jobId) {
-  const store = await readStore();
-  const job   = (store.autopilotJobs || []).find(j => j.id === jobId);
-  if (!job) return;
-  const story = store.stories.find(s => s.id === job.storyId);
-  if (!story) return await (async () => {
-    Object.assign(job, { status: "error", error: "Story not found." });
-    await writeStore(store);
-  })();
+// angle exists, generates the script/scenes if missing, fills in any scene
+// missing a voiceover via Edge TTS and any scene missing footage via Pexels
+// stock search, then queues a render (defaulting to full YouTube 16:9).
+// Uses mutateStore() on every write so concurrent API calls are never clobbered.
+async function runAutopilot(jobId, presetKey = "long-form") {
+  activeAutopilotJobs.add(jobId);
+  const safePreset = RENDER_PRESETS[presetKey] ? presetKey : "long-form";
+  const orientation = orientationForPreset(safePreset);
 
-  const setStage = async (stage) => { job.stage = stage; await writeStore(store); };
+  const checkCancelled = () => cancelledAutopilotJobs.has(jobId);
+  const updateJob = (patch) => mutateStore(s => {
+    const j = (s.autopilotJobs || []).find(x => x.id === jobId);
+    if (j) Object.assign(j, patch);
+    return j;
+  });
+  const addWarning = (msg) => mutateStore(s => {
+    const j = (s.autopilotJobs || []).find(x => x.id === jobId);
+    if (j) { j.warnings ||= []; j.warnings.push(msg); }
+  });
 
   try {
-    job.status = "running";
-    await setStage("checking angle");
+    const initial = await updateJob({ status: "running", stage: "checking angle", format: safePreset });
+    if (!initial) return;
+    const storyId = initial.storyId;
 
-    if (!(story.research?.approvedAngle || story.angle)) {
-      throw new Error("No approved editorial angle yet — approve one in Research Studio first.");
-    }
+    const prepared = await mutateStore(s => {
+      const st = s.stories.find(x => x.id === storyId);
+      if (!st) throw new Error("Story not found.");
+      if (!(st.research?.approvedAngle || st.angle)) {
+        throw new Error("No approved editorial angle yet — approve one in Research Studio first.");
+      }
+      if (!st.script || !(st.script.scenes || []).length) {
+        st.script = draftScriptPackage(st);
+        st.status = "Script";
+      }
+      return {
+        scenes: (st.script.scenes || []).map(sc => ({ ...sc })),
+        title:  st.title,
+        topic:  st.topic,
+        assets: (st.production?.assets || []).map(a => ({ role: a.role, sceneId: a.sceneId }))
+      };
+    });
 
-    if (!story.script || !(story.script.scenes || []).length) {
-      await setStage("writing script");
-      story.script  = draftScriptPackage(story);
-      story.status  = "Script";
-      await writeStore(store);
-    }
-
-    const scenes = story.script.scenes || [];
-    const dir    = path.join(UPLOADS_DIR, story.id);
+    const scenes = prepared.scenes;
+    const dir = path.join(UPLOADS_DIR, storyId);
     await fs.mkdir(dir, { recursive: true });
 
     for (let i = 0; i < scenes.length; i++) {
+      if (checkCancelled()) throw new Error("Cancelled by user.");
       const scene = scenes[i];
-      await setStage(`voiceover ${i + 1}/${scenes.length}`);
-      const hasVoiceover = (story.production?.assets || [])
-        .some(a => a.role === "voiceover" && a.sceneId === scene.id);
+      await updateJob({ stage: `voiceover ${i + 1}/${scenes.length}` });
+      const hasVoiceover = prepared.assets.some(a => a.role === "voiceover" && a.sceneId === scene.id);
       if (!hasVoiceover && scene.voiceover) {
         try {
           const dest = path.join(dir, `${Date.now()}-tts-${scene.id}.mp3`);
-          await synthesizeVoiceover(scene.voiceover, dest);
-          await registerProductionAsset(story, story.id, {
-            filePath: dest, fileName: path.basename(dest), mimeType: "audio/mpeg",
-            role: "voiceover", sceneId: scene.id, source: "tts-google"
+          const { wordTimings } = await synthesizeVoiceover(scene.voiceover, dest);
+          await mutateStore(async s => {
+            const st = s.stories.find(x => x.id === storyId);
+            if (!st) return;
+            await registerProductionAsset(st, storyId, {
+              filePath: dest, fileName: path.basename(dest), mimeType: "audio/mpeg",
+              role: "voiceover", sceneId: scene.id, source: "tts-edge", wordTimings
+            });
           });
-          await writeStore(store);
         } catch (err) {
-          job.warnings ||= [];
-          job.warnings.push(`Scene ${i + 1} voiceover: ${err.message}`);
+          await addWarning(`Scene ${i + 1} voiceover: ${err.message}`);
         }
       }
     }
 
     for (let i = 0; i < scenes.length; i++) {
+      if (checkCancelled()) throw new Error("Cancelled by user.");
       const scene = scenes[i];
-      await setStage(`visuals ${i + 1}/${scenes.length}`);
-      const hasFootage = (story.production?.assets || [])
-        .some(a => a.role === "footage" && a.sceneId === scene.id);
+      await updateJob({ stage: `visuals ${i + 1}/${scenes.length}` });
+      const hasFootage = prepared.assets.some(a => a.role === "footage" && a.sceneId === scene.id);
       if (!hasFootage) {
         try {
-          const query = scene.onscreen || scene.title || story.title;
+          const query = buildStockQuery(scene, { title: prepared.title, topic: prepared.topic });
           const dest  = path.join(dir, `${Date.now()}-stock-${scene.id}.mp4`);
-          await fetchStockFootage(query, dest);
-          await registerProductionAsset(story, story.id, {
-            filePath: dest, fileName: path.basename(dest), mimeType: "video/mp4",
-            role: "footage", sceneId: scene.id, source: "stock-pexels"
+          await fetchStockFootage(query, dest, { orientation });
+          await mutateStore(async s => {
+            const st = s.stories.find(x => x.id === storyId);
+            if (!st) return;
+            await registerProductionAsset(st, storyId, {
+              filePath: dest, fileName: path.basename(dest), mimeType: "video/mp4",
+              role: "footage", sceneId: scene.id, source: "stock-pexels"
+            });
           });
-          await writeStore(store);
         } catch (err) {
-          job.warnings ||= [];
-          job.warnings.push(`Scene ${i + 1} visual: ${err.message}`);
+          await addWarning(`Scene ${i + 1} visual: ${err.message}`);
         }
       }
     }
 
-    await setStage("rendering");
-    const renderJob = {
-      id: crypto.randomUUID(), storyId: story.id, format: "long-form",
-      presetLabel: RENDER_PRESETS["long-form"].label, status: "queued", progress: 0,
-      warnings: [], createdAt: new Date().toISOString(), startedAt: null,
-      completedAt: null, outputUrl: null, error: null
-    };
-    store.renderJobs ||= [];
-    store.renderJobs.unshift(renderJob);
-    job.renderJobId = renderJob.id;
-    await writeStore(store);
+    if (checkCancelled()) throw new Error("Cancelled by user.");
 
-    await _runRender(renderJob.id, story, "long-form");
+    await updateJob({ stage: "rendering" });
+    const renderJob = await mutateStore(s => {
+      const st = s.stories.find(x => x.id === storyId);
+      if (!st) throw new Error("Story not found.");
+      const rj = {
+        id: crypto.randomUUID(), storyId, format: safePreset,
+        presetLabel: RENDER_PRESETS[safePreset].label, status: "queued", progress: 0,
+        warnings: [], createdAt: new Date().toISOString(), startedAt: null,
+        completedAt: null, outputUrl: null, error: null
+      };
+      s.renderJobs ||= [];
+      s.renderJobs.unshift(rj);
+      const j = (s.autopilotJobs || []).find(x => x.id === jobId);
+      if (j) j.renderJobId = rj.id;
+      return rj;
+    });
 
-    const finalStore = await readStore();
-    const finalRenderJob = (finalStore.renderJobs || []).find(j => j.id === renderJob.id);
-    const finalJob = (finalStore.autopilotJobs || []).find(j => j.id === jobId);
-    if (finalJob) {
-      finalJob.status      = finalRenderJob?.status === "error" ? "error" : "done";
-      finalJob.error       = finalRenderJob?.status === "error" ? finalRenderJob.error : null;
-      finalJob.outputUrl   = finalRenderJob?.outputUrl || null;
-      finalJob.completedAt = new Date().toISOString();
-      finalJob.stage       = "complete";
-      await writeStore(finalStore);
-    }
+    await _runRender(renderJob.id, storyId, safePreset);
+
+    await mutateStore(s => {
+      const finalRenderJob = (s.renderJobs || []).find(j => j.id === renderJob.id);
+      const finalJob = (s.autopilotJobs || []).find(j => j.id === jobId);
+      if (finalJob) {
+        finalJob.status      = finalRenderJob?.status === "error" ? "error" : "done";
+        finalJob.error       = finalRenderJob?.status === "error" ? finalRenderJob.error : null;
+        finalJob.outputUrl   = finalRenderJob?.outputUrl || null;
+        finalJob.completedAt = new Date().toISOString();
+        finalJob.stage       = finalJob.status === "done" ? "complete" : "failed";
+      }
+    });
   } catch (error) {
-    const errStore = await readStore();
-    const errJob = (errStore.autopilotJobs || []).find(j => j.id === jobId);
-    if (errJob) {
-      errJob.status = "error";
-      errJob.error  = error.message;
-      errJob.completedAt = new Date().toISOString();
-      await writeStore(errStore);
-    }
+    await updateJob({
+      status: "error",
+      stage: cancelledAutopilotJobs.has(jobId) ? "cancelled" : "failed",
+      error: error.message,
+      completedAt: new Date().toISOString()
+    });
+  } finally {
+    activeAutopilotJobs.delete(jobId);
+    cancelledAutopilotJobs.delete(jobId);
   }
 }
 
@@ -474,19 +653,109 @@ function buildCaptionChunks(text = "", durationSeconds = 0) {
   });
 }
 
-// Builds the chained drawtext filter string for a scene's captions + overlays.
-// Captions render as a bottom-anchored subtitle bar; overlays render as a
-// large centered title (top third) or a lower-third banner, each windowed
-// to its own [start, end] using ffmpeg's enable='between(t,a,b)'.
-function buildDrawtextFilters(scene) {
+// Groups word-level timestamps from Edge TTS (`{ part, start, end }` in ms)
+// into readable ~7-word caption chunks with exact speech-synced start/end.
+function buildCaptionChunksFromWords(words = [], chunkSize = 7) {
+  const cleaned = words
+    .map(w => ({ text: String(w.part || "").trim(), start: Number(w.start), end: Number(w.end) }))
+    .filter(w => w.text && Number.isFinite(w.start) && Number.isFinite(w.end));
+  if (!cleaned.length) return [];
+
+  const chunks = [];
+  for (let i = 0; i < cleaned.length; i += chunkSize) {
+    const group = cleaned.slice(i, i + chunkSize);
+    chunks.push({
+      text:  group.map(g => g.text).join(" "),
+      start: Number((group[0].start / 1000).toFixed(2)),
+      end:   Number((group[group.length - 1].end / 1000).toFixed(2))
+    });
+  }
+  return chunks;
+}
+
+// Wraps text into lines up to `maxChars` so captions/overlays never clip off-screen.
+function wrapText(text = "", maxChars = 42) {
+  const words = String(text).trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return "";
+  const lines = [];
+  let line = "";
+  for (const word of words) {
+    if (!line) {
+      line = word;
+    } else if ((line.length + 1 + word.length) <= maxChars) {
+      line += ` ${word}`;
+    } else {
+      lines.push(line);
+      line = word;
+    }
+  }
+  if (line) lines.push(line);
+  return lines.join("\n");
+}
+
+function escapeFfmpegPath(filePath) {
+  return filePath.replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "\\'");
+}
+
+function formatSrtTime(seconds = 0) {
+  const ms = Math.max(0, Math.round(seconds * 1000));
+  const h = Math.floor(ms / 3600000);
+  const m = Math.floor((ms % 3600000) / 60000);
+  const s = Math.floor((ms % 60000) / 1000);
+  const rem = ms % 1000;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")},${String(rem).padStart(3, "0")}`;
+}
+
+function buildSrtForStory(story) {
+  const scenes = story.script?.scenes || [];
+  let offset = 0;
+  let index = 1;
+  const blocks = [];
+  for (const scene of scenes) {
+    const dur = Number(scene.durationSeconds || 0);
+    if (scene.captionsEnabled !== false) {
+      for (const cap of scene.captions || []) {
+        if (!cap.text) continue;
+        const start = offset + Number(cap.start || 0);
+        const end = offset + Number(cap.end || start + 1);
+        blocks.push(`${index++}\n${formatSrtTime(start)} --> ${formatSrtTime(end)}\n${wrapText(cap.text, 42)}\n`);
+      }
+    }
+    offset += dur > 0 ? dur : 4;
+  }
+  return blocks.join("\n");
+}
+
+// Builds chained drawtext filters using `textfile=` + wrapped lines scaled to
+// the target video resolution so captions and overlays stay readable and inside
+// the frame on 16:9, 9:16, and 1:1 exports.
+async function buildDrawtextFilters(scene, { width, height, tmpDir, sceneIndex }) {
   const filters = [];
+  const isPortrait = height > width;
+  const capFontSize   = isPortrait ? 44 : Math.round(height * 0.042);
+  const titleFontSize = isPortrait ? 58 : Math.round(height * 0.062);
+  const lowerFontSize = isPortrait ? 38 : Math.round(height * 0.036);
+  const maxCapChars   = isPortrait ? 26 : 44;
+  const maxTitleChars = isPortrait ? 22 : 34;
+  const capBottomPad  = isPortrait ? Math.round(height * 0.14) : Math.round(height * 0.08);
+  const lowerY        = isPortrait ? Math.round(height * 0.72) : Math.round(height * 0.74);
+
+  let fileCounter = 0;
+  const writeFilterText = async (content) => {
+    const textPath = path.join(tmpDir, `txt-s${sceneIndex}-${fileCounter++}.txt`);
+    await fs.writeFile(textPath, content, "utf8");
+    return escapeFfmpegPath(textPath);
+  };
 
   if (scene.captionsEnabled !== false) {
     for (const cap of scene.captions || []) {
       if (!cap.text) continue;
+      const wrapped = wrapText(cap.text, maxCapChars);
+      const tf = await writeFilterText(wrapped);
       filters.push(
-        `drawtext=text='${escapeDrawtext(cap.text)}':fontsize=42:fontcolor=white:` +
-        `box=1:boxcolor=black@0.55:boxborderw=14:x=(w-text_w)/2:y=h-160:` +
+        `drawtext=textfile='${tf}':reload=0:fontsize=${capFontSize}:fontcolor=white:` +
+        `line_spacing=8:box=1:boxcolor=black@0.62:boxborderw=14:` +
+        `x=(w-text_w)/2:y=h-text_h-${capBottomPad}:` +
         `enable='between(t,${cap.start},${cap.end})'`
       );
     }
@@ -495,11 +764,13 @@ function buildDrawtextFilters(scene) {
   for (const overlay of scene.overlays || []) {
     if (!overlay.text) continue;
     const isTitle = overlay.type === "title";
+    const wrapped = wrapText(overlay.text, isTitle ? maxTitleChars : maxCapChars);
+    const tf = await writeFilterText(wrapped);
     const style = isTitle
-      ? `fontsize=64:fontcolor=white:box=1:boxcolor=black@0.35:boxborderw=18:x=(w-text_w)/2:y=h*0.12`
-      : `fontsize=38:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=12:x=60:y=h-260`;
+      ? `fontsize=${titleFontSize}:fontcolor=white:line_spacing=10:box=1:boxcolor=black@0.45:boxborderw=18:x=(w-text_w)/2:y=h*0.12`
+      : `fontsize=${lowerFontSize}:fontcolor=white:line_spacing=8:box=1:boxcolor=black@0.68:boxborderw=12:x=60:y=${lowerY}`;
     filters.push(
-      `drawtext=text='${escapeDrawtext(overlay.text)}':${style}:` +
+      `drawtext=textfile='${tf}':reload=0:${style}:` +
       `enable='between(t,${overlay.start ?? 0},${overlay.end ?? 999})'`
     );
   }
@@ -625,35 +896,42 @@ function draftScriptPackage(story) {
   return {status:"draft",aiGenerated:false,generatedAt:new Date().toISOString(),settings:{...(story.script?.settings||{}),targetMinutes:target,tone,audience,approvedAngle:angle},title:story.title,hook,narration,outro,durationMinutes:target,scenes:buildScenes(story,{hook,narration,outro,target})};
 }
 function buildScenes(story,script) {
+  const baseKeywords = extractTopicKeywords(story.title || "", 3);
   const chunks=[
-    {title:"The hook",type:"cinematic",voiceover:script.hook,visual:`Fast, cinematic introduction to ${story.title}; modern technology newsroom mood; no text baked into the image.`,onscreen:"WHAT JUST CHANGED?",assetSource:"Flow"},
-    {title:"What happened",type:"explainer",voiceover:(story.research?.brief?.whatHappened||story.summary||script.narration.split("\n\n")[0]),visual:`Clean technology explainer visuals for ${story.title}; use abstract product and developer imagery, avoid invented UI details.`,onscreen:"WHAT HAPPENED",assetSource:"Flow"},
-    {title:"Why it matters",type:"analysis",voiceover:story.research?.brief?.whyMatters||"Explain the practical significance.",visual:`Developer-focused visual showing the practical consequence of the technology; realistic workstation and software workflow.`,onscreen:"WHY IT MATTERS",assetSource:"Flow"},
-    {title:"Developer impact",type:"demo",voiceover:story.research?.brief?.developerImpact||"Show the concrete developer impact.",visual:`Actual screen recording or official product demonstration should be used here where available.`,onscreen:"FOR DEVELOPERS",assetSource:"Creator footage / official source"},
-    {title:"Limits and caveats",type:"analysis",voiceover:story.research?.brief?.caveats||"Explain limitations and uncertainty.",visual:`Minimal, serious visual metaphor for limitations, trade-offs and uncertainty.`,onscreen:"THE CATCH",assetSource:"Flow"},
-    {title:"What to do next",type:"conclusion",voiceover:script.outro,visual:`Confident closing shot of a developer finishing a technology project; subtle cinematic motion.`,onscreen:"WHAT SHOULD YOU DO?",assetSource:"Flow"}
+    {title:"The hook",type:"cinematic",voiceover:script.hook,visual:`Fast, cinematic introduction to ${story.title}; modern technology newsroom mood; no text baked into the image.`,onscreen:"WHAT JUST CHANGED?",visualQuery:`${baseKeywords} technology`.trim(),assetSource:"Flow"},
+    {title:"What happened",type:"explainer",voiceover:(story.research?.brief?.whatHappened||story.summary||script.narration.split("\n\n")[0]),visual:`Clean technology explainer visuals for ${story.title}; use abstract product and developer imagery, avoid invented UI details.`,onscreen:"WHAT HAPPENED",visualQuery:`${baseKeywords} software screen`.trim(),assetSource:"Flow"},
+    {title:"Why it matters",type:"analysis",voiceover:story.research?.brief?.whyMatters||"Explain the practical significance.",visual:`Developer-focused visual showing the practical consequence of the technology; realistic workstation and software workflow.`,onscreen:"WHY IT MATTERS",visualQuery:"developer coding workstation",assetSource:"Flow"},
+    {title:"Developer impact",type:"demo",voiceover:story.research?.brief?.developerImpact||"Show the concrete developer impact.",visual:`Actual screen recording or official product demonstration should be used here where available.`,onscreen:"FOR DEVELOPERS",visualQuery:"software engineer computer",assetSource:"Creator footage / official source"},
+    {title:"Limits and caveats",type:"analysis",voiceover:story.research?.brief?.caveats||"Explain limitations and uncertainty.",visual:`Minimal, serious visual metaphor for limitations, trade-offs and uncertainty.`,onscreen:"THE CATCH",visualQuery:"data center servers technology",assetSource:"Flow"},
+    {title:"What to do next",type:"conclusion",voiceover:script.outro,visual:`Confident closing shot of a developer finishing a technology project; subtle cinematic motion.`,onscreen:"WHAT SHOULD YOU DO?",visualQuery:"modern tech office workspace",assetSource:"Flow"}
   ];
   return chunks.map((scene,i)=>({
     id:crypto.randomUUID(),title:scene.title,type:scene.type,duration:i===0?"0:00–0:15":`Scene ${i+1}`,
-    voiceover:scene.voiceover,visual:scene.visual,onscreen:scene.onscreen,assetSource:scene.assetSource,
+    voiceover:scene.voiceover,visual:scene.visual,onscreen:scene.onscreen,visualQuery:scene.visualQuery,assetSource:scene.assetSource,
     assetRequirements:[{id:"visual",type:scene.assetSource.includes("Creator")?"screen-recording":"b-roll",description:scene.visual,source:scene.assetSource,required:true,completed:false}],
     flowPrompts:scene.assetSource.includes("Flow")?[`Cinematic technology video shot for a faceless YouTube explainer: ${scene.visual}. Realistic, polished, professional, no logos unless provided, no fabricated readable UI text, 16:9, natural motion, clean composition.`]:[]
   }));
 }
 
-// Async FFmpeg worker — updates job status in the store, runs off the request cycle.
-async function _runRender(jobId, story, presetKey) {
-  const store = await readStore();
-  const job   = store.renderJobs.find(j => j.id === jobId);
-  if (!job) return;
+// Async FFmpeg worker — reads fresh story state and updates only its job record via mutateStore.
+async function _runRender(jobId, storyId, presetKey) {
+  const updateJob = (patch) => mutateStore(s => {
+    const j = (s.renderJobs || []).find(x => x.id === jobId);
+    if (j) Object.assign(j, patch);
+  });
 
-  const updateJob = async (patch) => {
-    Object.assign(job, patch);
-    await writeStore(store);
-  };
+  const storeSnap = await readStore();
+  const story = storeSnap.stories.find(s => s.id === storyId);
+  if (!story) {
+    return await updateJob({ status: "error", error: "Story not found.", progress: 0 });
+  }
 
   const preset = RENDER_PRESETS[presetKey] || RENDER_PRESETS["long-form"];
-  const { width, height, cropMode, useShortHighlights } = preset;
+  const { width, height, useShortHighlights } = preset;
+  // Honor user's Mix tab framing choice when explicitly set; otherwise use preset default.
+  const cropMode = ["pad", "crop"].includes(story.production?.cropMode)
+    ? story.production.cropMode
+    : preset.cropMode;
   const warnings = [];
 
   await updateJob({ status: "processing", startedAt: new Date().toISOString(), progress: 5, warnings });
@@ -663,8 +941,6 @@ async function _runRender(jobId, story, presetKey) {
 
   try {
     const allScenes = story.script?.scenes || [];
-    // Short-format renders use only scenes marked includeInShort, if any are marked;
-    // otherwise fall back to the full scene list (cropped to the short frame).
     const scenes = (useShortHighlights && allScenes.some(s => s.includeInShort))
       ? allScenes.filter(s => s.includeInShort)
       : allScenes;
@@ -678,7 +954,7 @@ async function _runRender(jobId, story, presetKey) {
       ? `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height}`
       : `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2`;
 
-    // ── Step 1: render each scene to its own normalized clip (video, audio, captions, overlays burned in) ──
+    // ── Step 1: render each scene to its own normalized clip ──
     const sceneClips = [];
     for (let i = 0; i < scenes.length; i++) {
       const scene = scenes[i];
@@ -696,7 +972,8 @@ async function _runRender(jobId, story, presetKey) {
         warnings.push(`Scene ${i + 1} has no voiceover — using a ${duration}s fallback duration with silent audio.`);
       }
 
-      const vf = [cropFilter, ...buildDrawtextFilters(scene)].join(",");
+      const textFilters = await buildDrawtextFilters(scene, { width, height, tmpDir: jobTmpDir, sceneIndex: i });
+      const vf = [cropFilter, ...textFilters].join(",");
       const clipPath = path.join(jobTmpDir, `scene-${i}.mp4`);
       const args = ["-y"];
 
@@ -711,14 +988,14 @@ async function _runRender(jobId, story, presetKey) {
         "-vf", vf,
         "-map", "0:v", "-map", "1:a",
         "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-pix_fmt", "yuv420p", "-r", "30",
-        "-c:a", "aac", "-shortest",
+        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-shortest",
         clipPath
       );
 
       await execFileAsync("ffmpeg", args);
       const actualDuration = (await ffprobeDuration(clipPath)) || duration;
       sceneClips.push({ path: clipPath, duration: actualDuration });
-      await updateJob({ progress: 5 + Math.round(((i + 1) / scenes.length) * 45) });
+      await updateJob({ progress: 5 + Math.round(((i + 1) / scenes.length) * 45), warnings });
     }
 
     if (!sceneClips.length) {
@@ -726,8 +1003,9 @@ async function _runRender(jobId, story, presetKey) {
     }
 
     // ── Step 2: concatenate scene clips (plain cut, or crossfade transition) ──
-    const transition         = story.production?.transition || "cut";
-    const transitionDuration = Math.max(0.1, Number(story.production?.transitionDuration || 0.5));
+    const transition = story.production?.transition || "cut";
+    const minClipDuration = Math.min(...sceneClips.map(c => c.duration));
+    const transitionDuration = Math.max(0.1, Math.min(Number(story.production?.transitionDuration || 0.5), minClipDuration * 0.4));
     const concatPath = path.join(jobTmpDir, "concat.mp4");
     let totalDuration;
 
@@ -742,8 +1020,8 @@ async function _runRender(jobId, story, presetKey) {
       for (let i = 1; i < sceneClips.length; i++) {
         const offset = Math.max(0, cumulative - transitionDuration);
         const vTag = `v${i}`, aTag = `a${i}`;
-        filterParts.push(`[${lastVideoTag}][${i}:v]xfade=transition=fade:duration=${transitionDuration}:offset=${offset.toFixed(2)}[${vTag}]`);
-        filterParts.push(`[${lastAudioTag}][${i}:a]acrossfade=d=${transitionDuration}[${aTag}]`);
+        filterParts.push(`[${lastVideoTag}][${i}:v]xfade=transition=fade:duration=${transitionDuration.toFixed(2)}:offset=${offset.toFixed(2)}[${vTag}]`);
+        filterParts.push(`[${lastAudioTag}][${i}:a]acrossfade=d=${transitionDuration.toFixed(2)}[${aTag}]`);
         lastVideoTag = vTag; lastAudioTag = aTag;
         cumulative = cumulative + sceneClips[i].duration - transitionDuration;
       }
@@ -753,8 +1031,8 @@ async function _runRender(jobId, story, presetKey) {
         "-y", ...inputArgs,
         "-filter_complex", filterParts.join(";"),
         "-map", `[${lastVideoTag}]`, "-map", `[${lastAudioTag}]`,
-        "-c:v", "libx264", "-preset", "fast", "-crf", "23",
-        "-c:a", "aac",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-ar", "44100", "-ac", "2",
         concatPath
       ]);
     } else {
@@ -765,14 +1043,14 @@ async function _runRender(jobId, story, presetKey) {
 
       await execFileAsync("ffmpeg", [
         "-y", "-f", "concat", "-safe", "0", "-i", listFile,
-        "-c:v", "libx264", "-preset", "fast", "-crf", "23",
-        "-c:a", "aac",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-ar", "44100", "-ac", "2",
         concatPath
       ]);
     }
     await updateJob({ progress: 70 });
 
-    // ── Step 3: mix in background music (looped/trimmed, attenuated) if configured ──
+    // ── Step 3: mix in background music without halving voiceover volume ──
     const music      = story.production?.music;
     const musicAsset = music?.enabled && music?.assetId ? assets.find(a => a.id === music.assetId) : null;
     let finalPath = concatPath;
@@ -786,9 +1064,9 @@ async function _runRender(jobId, story, presetKey) {
         "-stream_loop", "-1", "-i", musicAsset.path,
         "-filter_complex",
         `[1:a]volume=${volume},atrim=0:${totalDuration.toFixed(2)}[music];` +
-        `[0:a][music]amix=inputs=2:duration=first:dropout_transition=0[a]`,
+        `[0:a][music]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]`,
         "-map", "0:v", "-map", "[a]",
-        "-c:v", "copy", "-c:a", "aac",
+        "-c:v", "copy", "-c:a", "aac", "-ar", "44100", "-ac", "2",
         mixedPath
       ]);
       finalPath = mixedPath;
@@ -800,7 +1078,6 @@ async function _runRender(jobId, story, presetKey) {
     await fs.mkdir(outDir, { recursive: true });
     const outFile = path.join(outDir, `${jobId}-${presetKey}.mp4`);
     await fs.copyFile(finalPath, outFile);
-    await fs.rm(jobTmpDir, { recursive: true, force: true }).catch(() => {});
 
     await updateJob({
       status:      "done",
@@ -811,6 +1088,8 @@ async function _runRender(jobId, story, presetKey) {
     });
   } catch (error) {
     await updateJob({ status: "error", error: error.message, progress: 0, warnings });
+  } finally {
+    await fs.rm(jobTmpDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -1121,11 +1400,12 @@ async function handleApi(req, res) {
     return json(res, 200, story);
   }
 
-  // Auto-generate a single scene's voiceover via Google TTS.
+  // Auto-generate a single scene's voiceover via Edge TTS (replaces any prior scene voiceover on the scene pointer).
   const autoVoiceoverMatch = pathname.match(/^\/api\/stories\/([^/]+)\/script\/scenes\/([^/]+)\/voiceover\/auto$/);
   if (autoVoiceoverMatch && req.method === "POST") {
-    const story   = getStoryOrThrow(store, decodeURIComponent(autoVoiceoverMatch[1]));
+    const storyId = decodeURIComponent(autoVoiceoverMatch[1]);
     const sceneId = decodeURIComponent(autoVoiceoverMatch[2]);
+    const story   = getStoryOrThrow(store, storyId);
     const scene   = (story.script?.scenes || []).find(s => s.id === sceneId);
     if (!scene) return json(res, 404, { error: "Scene not found" });
     if (!scene.voiceover) return json(res, 400, { error: "This scene has no narration text to synthesize." });
@@ -1134,70 +1414,150 @@ async function handleApi(req, res) {
       const dir  = path.join(UPLOADS_DIR, story.id);
       await fs.mkdir(dir, { recursive: true });
       const dest = path.join(dir, `${Date.now()}-tts-${scene.id}.mp3`);
-      await synthesizeVoiceover(scene.voiceover, dest);
-      await registerProductionAsset(story, story.id, {
-        filePath: dest, fileName: path.basename(dest), mimeType: "audio/mpeg",
-        role: "voiceover", sceneId: scene.id, source: "tts-google"
+      const { wordTimings } = await synthesizeVoiceover(scene.voiceover, dest);
+      const updated = await mutateStore(async s => {
+        const st = getStoryOrThrow(s, storyId);
+        // Remove previous auto/attached voiceover reference for this scene so the new clip wins.
+        if (st.production?.assets) {
+          st.production.assets = st.production.assets.filter(a => !(a.role === "voiceover" && a.sceneId === sceneId));
+        }
+        await registerProductionAsset(st, st.id, {
+          filePath: dest, fileName: path.basename(dest), mimeType: "audio/mpeg",
+          role: "voiceover", sceneId, source: "tts-edge", wordTimings
+        });
+        return st;
       });
-      await writeStore(store);
-      return json(res, 200, story);
+      return json(res, 200, updated);
     } catch (error) {
       return json(res, 502, { error: error.message });
     }
   }
 
-  // Auto-attach stock footage to a single scene via Pexels.
+  // Auto-attach stock footage to a single scene via Pexels (accepts optional { query, orientation }).
   const autoVisualMatch = pathname.match(/^\/api\/stories\/([^/]+)\/script\/scenes\/([^/]+)\/visual\/auto$/);
   if (autoVisualMatch && req.method === "POST") {
-    const story   = getStoryOrThrow(store, decodeURIComponent(autoVisualMatch[1]));
+    const storyId = decodeURIComponent(autoVisualMatch[1]);
     const sceneId = decodeURIComponent(autoVisualMatch[2]);
+    const data    = await body(req);
+    const story   = getStoryOrThrow(store, storyId);
     const scene   = (story.script?.scenes || []).find(s => s.id === sceneId);
     if (!scene) return json(res, 404, { error: "Scene not found" });
 
     try {
-      const dir   = path.join(UPLOADS_DIR, story.id);
+      const dir         = path.join(UPLOADS_DIR, story.id);
       await fs.mkdir(dir, { recursive: true });
-      const dest  = path.join(dir, `${Date.now()}-stock-${scene.id}.mp4`);
-      const query = scene.onscreen || scene.title || story.title;
-      await fetchStockFootage(query, dest);
-      await registerProductionAsset(story, story.id, {
-        filePath: dest, fileName: path.basename(dest), mimeType: "video/mp4",
-        role: "footage", sceneId: scene.id, source: "stock-pexels"
+      const dest        = path.join(dir, `${Date.now()}-stock-${scene.id}.mp4`);
+      const query       = String(data.query || "").trim() || buildStockQuery(scene, story);
+      const orientation = data.orientation || "landscape";
+      await fetchStockFootage(query, dest, { orientation });
+      const updated = await mutateStore(async s => {
+        const st = getStoryOrThrow(s, storyId);
+        const sc = (st.script?.scenes || []).find(x => x.id === sceneId);
+        if (sc) sc.visualQuery = query;
+        if (st.production?.assets) {
+          st.production.assets = st.production.assets.filter(a => !(a.role === "footage" && a.sceneId === sceneId));
+        }
+        await registerProductionAsset(st, st.id, {
+          filePath: dest, fileName: path.basename(dest), mimeType: "video/mp4",
+          role: "footage", sceneId, source: "stock-pexels"
+        });
+        return st;
       });
-      await writeStore(store);
-      return json(res, 200, story);
+      return json(res, 200, updated);
     } catch (error) {
       return json(res, 502, { error: error.message });
     }
   }
 
+  // Export story captions as an SRT subtitle file for YouTube/TikTok upload.
+  const srtMatch = pathname.match(/^\/api\/stories\/([^/]+)\/captions\.srt$/);
+  if (srtMatch && req.method === "GET") {
+    const story = getStoryOrThrow(store, decodeURIComponent(srtMatch[1]));
+    const srt   = buildSrtForStory(story);
+    res.writeHead(200, {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Content-Disposition": `attachment; filename="${story.id}-captions.srt"`,
+      "Access-Control-Allow-Origin": "*"
+    });
+    return res.end(srt);
+  }
+
   // ── Autopilot: script → voiceover → visuals → render, hands-off ─────────────
+
+  const autopilotCancelMatch = pathname.match(/^\/api\/stories\/([^/]+)\/autopilot\/cancel$/);
+  if (autopilotCancelMatch && req.method === "POST") {
+    const storyId = decodeURIComponent(autopilotCancelMatch[1]);
+    const updated = await mutateStore(s => {
+      const jobs = (s.autopilotJobs || []).filter(j => j.storyId === storyId);
+      for (const j of jobs) {
+        if (j.status === "running" || j.status === "queued") {
+          if (activeAutopilotJobs.has(j.id)) {
+            cancelledAutopilotJobs.add(j.id);
+          } else {
+            j.status = "error";
+            j.stage  = "cancelled";
+            j.error  = "Cancelled / reset by user.";
+            j.completedAt = new Date().toISOString();
+          }
+        }
+      }
+      return jobs;
+    });
+    return json(res, 200, updated);
+  }
 
   const autopilotMatch = pathname.match(/^\/api\/stories\/([^/]+)\/autopilot$/);
   if (autopilotMatch && req.method === "GET") {
     const storyId = decodeURIComponent(autopilotMatch[1]);
-    const jobs = (store.autopilotJobs || []).filter(j => j.storyId === storyId);
+    let jobs = (store.autopilotJobs || []).filter(j => j.storyId === storyId);
+    // Auto-heal any orphaned jobs no longer tracked in memory.
+    const orphaned = jobs.some(j => (j.status === "running" || j.status === "queued") && !activeAutopilotJobs.has(j.id));
+    if (orphaned) {
+      jobs = await mutateStore(s => {
+        const list = (s.autopilotJobs || []).filter(j => j.storyId === storyId);
+        for (const j of list) {
+          if ((j.status === "running" || j.status === "queued") && !activeAutopilotJobs.has(j.id)) {
+            j.status = "error";
+            j.stage  = "interrupted";
+            j.error  = "Job stopped unexpectedly — run Autopilot again.";
+            j.completedAt = new Date().toISOString();
+          }
+        }
+        return list;
+      });
+    }
     return json(res, 200, jobs);
   }
   if (autopilotMatch && req.method === "POST") {
-    const storyId = decodeURIComponent(autopilotMatch[1]);
-    const story   = getStoryOrThrow(store, storyId);
+    const storyId   = decodeURIComponent(autopilotMatch[1]);
+    const data      = await body(req);
+    const story     = getStoryOrThrow(store, storyId);
+    const presetKey = RENDER_PRESETS[data.format] ? data.format : "long-form";
 
     if (!(story.research?.approvedAngle || story.angle)) {
       return json(res, 400, { error: "Approve an editorial angle in Research Studio before running Autopilot." });
     }
 
-    const job = {
-      id: crypto.randomUUID(), storyId, status: "queued", stage: "queued",
-      warnings: [], renderJobId: null, outputUrl: null, error: null,
-      createdAt: new Date().toISOString(), completedAt: null
-    };
-    store.autopilotJobs ||= [];
-    store.autopilotJobs.unshift(job);
-    await writeStore(store);
+    const alreadyActive = (store.autopilotJobs || []).some(
+      j => j.storyId === storyId && activeAutopilotJobs.has(j.id)
+    );
+    if (alreadyActive) {
+      return json(res, 409, { error: "Autopilot is already running for this story." });
+    }
 
-    // Run the full pipeline asynchronously — do not await.
-    runAutopilot(job.id).catch(err => console.error("Autopilot error for job", job.id, err.message));
+    const job = await mutateStore(s => {
+      const j = {
+        id: crypto.randomUUID(), storyId, format: presetKey,
+        status: "queued", stage: "queued",
+        warnings: [], renderJobId: null, outputUrl: null, error: null,
+        createdAt: new Date().toISOString(), completedAt: null
+      };
+      s.autopilotJobs ||= [];
+      s.autopilotJobs.unshift(j);
+      return j;
+    });
+
+    runAutopilot(job.id, presetKey).catch(err => console.error("Autopilot error for job", job.id, err.message));
 
     return json(res, 202, { job });
   }
@@ -1217,30 +1577,31 @@ async function handleApi(req, res) {
     }
 
     if (req.method === "POST") {
-      const story  = getStoryOrThrow(store, storyId);
-      const data   = await body(req);
+      getStoryOrThrow(store, storyId);
+      const data      = await body(req);
       const presetKey = RENDER_PRESETS[data.format] ? data.format : "long-form";
 
-      const job = {
-        id:          crypto.randomUUID(),
-        storyId,
-        format:      presetKey,
-        presetLabel: RENDER_PRESETS[presetKey].label,
-        status:      "queued",
-        progress:    0,
-        warnings:    [],
-        createdAt:   new Date().toISOString(),
-        startedAt:   null,
-        completedAt: null,
-        outputUrl:   null,
-        error:       null
-      };
-      store.renderJobs ||= [];
-      store.renderJobs.unshift(job);
-      await writeStore(store);
+      const job = await mutateStore(s => {
+        const j = {
+          id:          crypto.randomUUID(),
+          storyId,
+          format:      presetKey,
+          presetLabel: RENDER_PRESETS[presetKey].label,
+          status:      "queued",
+          progress:    0,
+          warnings:    [],
+          createdAt:   new Date().toISOString(),
+          startedAt:   null,
+          completedAt: null,
+          outputUrl:   null,
+          error:       null
+        };
+        s.renderJobs ||= [];
+        s.renderJobs.unshift(j);
+        return j;
+      });
 
-      // Run FFmpeg asynchronously — do not await.
-      _runRender(job.id, story, presetKey).catch(err =>
+      _runRender(job.id, storyId, presetKey).catch(err =>
         console.error("Render error for job", job.id, err.message)
       );
 
@@ -1248,35 +1609,88 @@ async function handleApi(req, res) {
     }
   }
 
-  // ── Media serving ────────────────────────────────────────────────────────────
+  // ── Media serving with HTTP Range support for smooth <video>/<audio> seeking ──
 
   if (req.method === "GET" && pathname.startsWith("/media/uploads/")) {
-    const rel  = pathname.replace("/media/uploads/", "");
+    const rel  = decodeURIComponent(pathname.replace("/media/uploads/", ""));
     const safe = path.normalize(path.join(UPLOADS_DIR, rel));
     if (!safe.startsWith(UPLOADS_DIR)) return json(res, 403, { error: "Forbidden" });
-    try {
-      const file = await fs.readFile(safe);
-      res.writeHead(200, { "Content-Type": "application/octet-stream" });
-      return res.end(file);
-    } catch { return json(res, 404, { error: "Not found" }); }
+    return streamMediaFile(req, res, safe);
   }
 
   if (req.method === "GET" && pathname.startsWith("/media/renders/")) {
-    const rel  = pathname.replace("/media/renders/", "");
+    const rel  = decodeURIComponent(pathname.replace("/media/renders/", ""));
     const safe = path.normalize(path.join(RENDERS_DIR, rel));
     if (!safe.startsWith(RENDERS_DIR)) return json(res, 403, { error: "Forbidden" });
-    try {
-      const file = await fs.readFile(safe);
-      res.writeHead(200, { "Content-Type": "video/mp4" });
-      return res.end(file);
-    } catch { return json(res, 404, { error: "Not found" }); }
+    return streamMediaFile(req, res, safe);
   }
 
   return json(res, 404, { error: "API route not found" });
 }
 
+const MEDIA_MIME_TYPES = {
+  ".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm",
+  ".mkv": "video/x-matroska", ".avi": "video/x-msvideo",
+  ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4",
+  ".aac": "audio/aac", ".ogg": "audio/ogg", ".flac": "audio/flac",
+  ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+  ".webp": "image/webp", ".gif": "image/gif"
+};
+
+async function streamMediaFile(req, res, filePath) {
+  let stat;
+  try {
+    stat = await fs.stat(filePath);
+  } catch {
+    return json(res, 404, { error: "Not found" });
+  }
+  const contentType = MEDIA_MIME_TYPES[path.extname(filePath).toLowerCase()] || "application/octet-stream";
+  const total = stat.size;
+  const range = req.headers.range;
+
+  if (range) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+    if (!match) {
+      res.writeHead(416, { "Content-Range": `bytes */${total}` });
+      return res.end();
+    }
+    const start = match[1] ? Number(match[1]) : 0;
+    const end   = match[2] ? Math.min(Number(match[2]), total - 1) : total - 1;
+    if (start >= total || start > end) {
+      res.writeHead(416, { "Content-Range": `bytes */${total}` });
+      return res.end();
+    }
+    res.writeHead(206, {
+      "Content-Type": contentType,
+      "Content-Range": `bytes ${start}-${end}/${total}`,
+      "Accept-Ranges": "bytes",
+      "Content-Length": end - start + 1
+    });
+    return createReadStream(filePath, { start, end }).pipe(res);
+  }
+
+  res.writeHead(200, {
+    "Content-Type": contentType,
+    "Accept-Ranges": "bytes",
+    "Content-Length": total
+  });
+  return createReadStream(filePath).pipe(res);
+}
+
 async function serveFile(req, res) {
   let pathname = decodeURIComponent(new URL(req.url, "http://localhost").pathname);
+  if (pathname.startsWith("/media/uploads/")) {
+    const rel = pathname.replace("/media/uploads/", "");
+    const safe = path.normalize(path.join(UPLOADS_DIR, rel));
+    if (!safe.startsWith(UPLOADS_DIR)) return json(res, 403, { error: "Forbidden" });
+    return streamMediaFile(req, res, safe);
+  }
+  if (pathname.startsWith("/media/renders/")) {
+    const rel = pathname.replace("/media/renders/", "");
+    const safe = path.normalize(path.join(RENDERS_DIR, rel));
+    if (!safe.startsWith(RENDERS_DIR)) return json(res, 403, { error: "Forbidden" });
+    return streamMediaFile(req, res, safe);
+  }
   if (pathname === "/") pathname = "/index.html";
   const safe = path.normalize(path.join(ROOT, pathname));
   if (!safe.startsWith(ROOT)) return json(res, 403, { error: "Forbidden" });
